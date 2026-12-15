@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+*.log
+bot.pid
+config.json
+inbox/

@@ -1,0 +1,1059 @@
+"""Antigravity <-> Telegram Personal Bridge Bot.
+
+Restricted strictly to ALLOWED_USER_ID. Supports:
+- Listing, switching, creating, and watching Antigravity conversations
+- Live progress updates (tool calls) and final output previews
+- Sending/receiving files (including zipping folders like build outputs)
+- Permission-gated PC controls (status, screenshot, shell, lock/sleep/restart/shutdown)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from antigravity_client import AntigravityClient
+from pc_control import (
+    get_pc_status,
+    power_action,
+    prepare_file_for_send,
+    run_shell,
+    take_screenshot,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+INBOX_DIR = BASE_DIR / "inbox"
+SCREENSHOT_PATH = BASE_DIR / "inbox" / "latest_screenshot.png"
+PID_PATH = BASE_DIR / "bot.pid"
+
+SEND_FILE_PATTERN = re.compile(r"\[SEND_FILE:\s*([^\]]+)\]", re.IGNORECASE)
+
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    level=logging.INFO,
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler(BASE_DIR / "bridge.log", encoding="utf-8"),
+    ],
+)
+logger = logging.getLogger("ag_tg_bridge")
+
+
+def load_env(env_path: Path) -> None:
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env(BASE_DIR / ".env")
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"])
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "active_conversation_id": None,
+    "project_id": None,
+    "default_model": "gemini-4-hydrogen-medium",
+    "auto_watch": True,
+    "permissions": {
+        "allow_shell": True,
+        "allow_shutdown": True,
+        "allow_files": True,
+        "allow_screenshot": True,
+    },
+}
+
+EFFORT_MODELS: dict[str, tuple[str, str]] = {
+    "low": ("Low", "gemini-4-hydrogen-low"),
+    "medium": ("Medium", "gemini-4-hydrogen-medium"),
+    "high": ("High", "gemini-4-hydrogen-high"),
+    "extra_high": ("Extra High", "gemini-4-hydrogen-tiered-high"),
+}
+
+
+def load_config() -> dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        save_config(DEFAULT_CONFIG)
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    merged = json.loads(json.dumps(DEFAULT_CONFIG))
+    merged.update({k: v for k, v in data.items() if k != "permissions"})
+    if isinstance(data.get("permissions"), dict):
+        merged["permissions"].update(data["permissions"])
+    return merged
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+
+ag_client = AntigravityClient()
+watch_tasks: dict[str, asyncio.Task[None]] = {}
+
+
+def is_authorized(update: Update) -> bool:
+    user = update.effective_user
+    chat = update.effective_chat
+    return bool(
+        user
+        and chat
+        and user.id == ALLOWED_USER_ID
+        and chat.id == ALLOWED_USER_ID
+    )
+
+
+def chunk_text(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    while text:
+        if len(text) <= limit:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip("\n")
+    return chunks
+
+
+async def send_long_message(
+    bot, chat_id: int, text: str
+) -> None:
+    for part in chunk_text(text):
+        await bot.send_message(chat_id=chat_id, text=part)
+
+
+async def send_file_to_chat(bot, chat_id: int, raw_path: str, caption: str = "") -> None:
+    target, is_temp = prepare_file_for_send(raw_path)
+    try:
+        with target.open("rb") as fh:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=fh,
+                filename=target.name,
+                caption=caption[:1024] if caption else None,
+            )
+    finally:
+        if is_temp:
+            target.unlink(missing_ok=True)
+
+
+def _main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("💬 Chats", callback_data="menu:chats"),
+                InlineKeyboardButton("🆕 New Chat", callback_data="menu:new"),
+            ],
+            [
+                InlineKeyboardButton("🖥 PC Status", callback_data="menu:status"),
+                InlineKeyboardButton("📊 Model & Usage", callback_data="menu:usage"),
+            ],
+            [
+                InlineKeyboardButton("📸 Screenshot", callback_data="menu:screenshot"),
+                InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
+            ],
+            [
+                InlineKeyboardButton("⚡ Power", callback_data="menu:power"),
+            ],
+        ]
+    )
+
+
+def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    active = cfg.get("active_conversation_id")
+    active_str = html.escape(active[:8]) if active else "None (next message starts a new chat)"
+    model_str = html.escape(str(cfg.get("default_model", "flash")))
+    text = (
+        "🤖 <b>Antigravity Personal Bridge</b>\n"
+        f"Active chat: <code>{active_str}</code>\n"
+        f"Default model: <code>{model_str}</code>\n\n"
+        "<blockquote expandable>"
+        "<b>Commands Reference</b>\n"
+        "/chats — List &amp; switch Antigravity chats\n"
+        "/new &lt;prompt&gt; — Start a fresh chat\n"
+        "/use &lt;id&gt; — Switch active chat (or /clear)\n"
+        "/watch — Watch active chat progress\n"
+        "/stopwatch — Stop watching chats\n"
+        "/model &lt;flash|pro|flash_lite&gt; — Set model\n"
+        "/usage — Token usage &amp; model stats\n"
+        "/status — PC, RAM &amp; open apps status\n"
+        "/get &lt;path&gt; — Send file or folder (.zip)\n"
+        "/screenshot — Capture PC screen silently\n"
+        "/sh &lt;cmd&gt; — Run PowerShell command\n"
+        "/perms — Toggle permissions\n"
+        "/lock /sleep /restart /shutdown — PC power"
+        "</blockquote>"
+    )
+    return text, _main_menu_keyboard()
+
+
+def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
+    perms = cfg["permissions"]
+
+    def label(name: str, key: str) -> str:
+        state = "✅ ON" if perms.get(key) else "❌ OFF"
+        return f"{name}: {state}"
+
+    auto_state = "✅ ON" if cfg.get("auto_watch", True) else "❌ OFF"
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(label("Shell (/sh)", "allow_shell"), callback_data="perm:allow_shell")],
+            [InlineKeyboardButton(label("Power (/shutdown)", "allow_shutdown"), callback_data="perm:allow_shutdown")],
+            [InlineKeyboardButton(label("Files (/get & upload)", "allow_files"), callback_data="perm:allow_files")],
+            [InlineKeyboardButton(label("Screenshot", "allow_screenshot"), callback_data="perm:allow_screenshot")],
+            [InlineKeyboardButton(f"Auto-Watch Chats: {auto_state}", callback_data="perm:auto_watch")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+        ]
+    )
+
+
+def _format_conv_label(conv: dict[str, Any], active_id: str | None) -> str:
+    cid = conv.get("id", "")
+    ann = conv.get("annotations") or {}
+    st = conv.get("state") or {}
+    title = ann.get("title") or st.get("summary") or cid[:8]
+    title = " ".join(title.split())[:42]
+    run_state = st.get("runState", "")
+    icon = "🟢" if run_state == "RUN_STATE_RUNNING" else "⚪"
+    star = " ⭐" if cid == active_id else ""
+    return f"{icon} {title}{star}"
+
+
+async def watch_conversation(
+    bot, chat_id: int, conversation_id: str, title_hint: str = ""
+) -> None:
+    """Poll a conversation until IDLE, editing a live progress message and sending output."""
+    progress_msg = await bot.send_message(
+        chat_id=chat_id,
+        text=f"⏳ Watching {title_hint or conversation_id[:8]}...",
+    )
+    last_status_text = ""
+    seen_tools = 0
+    initial_state = AntigravityClient.read_transcript_state(conversation_id)
+    seen_tools = len(initial_state["tool_calls"])
+    prev_response = initial_state["last_response"]
+
+    try:
+        for _ in range(360):  # up to ~18 minutes at 3s interval
+            await asyncio.sleep(3.0)
+            try:
+                conv = await ag_client.get_conversation(conversation_id)
+            except Exception as exc:
+                logger.warning("get_conversation error: %s", exc)
+                continue
+
+            st = conv.get("state") or {}
+            ann = conv.get("annotations") or {}
+            run_state = st.get("runState", "")
+            title = ann.get("title") or title_hint or conversation_id[:8]
+            tstate = AntigravityClient.read_transcript_state(conversation_id)
+            tools = tstate["tool_calls"]
+
+            if len(tools) > seen_tools:
+                recent = tools[-5:]
+                tool_lines = "\n".join(
+                    f"• {t['name']}" for t in recent
+                )
+                status_text = (
+                    f"⚙️ {title}\n"
+                    f"Steps/tools ({len(tools)}):\n{tool_lines}"
+                )
+                seen_tools = len(tools)
+                if status_text != last_status_text:
+                    try:
+                        await progress_msg.edit_text(status_text[:4000])
+                        last_status_text = status_text
+                    except Exception:
+                        pass
+
+            if run_state == "RUN_STATE_IDLE":
+                final_text = tstate["last_response"]
+                if final_text and final_text != prev_response:
+                    try:
+                        await progress_msg.edit_text(f"✅ {title} — Done")
+                    except Exception:
+                        pass
+                    await send_long_message(bot, chat_id, final_text)
+
+                    # Auto-send any [SEND_FILE: path] directives
+                    cfg = load_config()
+                    if cfg["permissions"].get("allow_files"):
+                        for match in SEND_FILE_PATTERN.findall(final_text):
+                            try:
+                                await send_file_to_chat(bot, chat_id, match.strip())
+                            except Exception as f_exc:
+                                await bot.send_message(
+                                    chat_id=chat_id,
+                                    text=f"⚠️ Failed to send file `{match.strip()}`: {f_exc}",
+                                )
+                else:
+                    try:
+                        await progress_msg.edit_text(
+                            f"✅ {title} is idle.\nSummary: {st.get('summary', '(none)')}"
+                        )
+                    except Exception:
+                        pass
+                return
+    except asyncio.CancelledError:
+        try:
+            await progress_msg.edit_text(f"🛑 Stopped watching {conversation_id[:8]}.")
+        except Exception:
+            pass
+        raise
+    finally:
+        watch_tasks.pop(conversation_id, None)
+
+
+def start_watching(bot, chat_id: int, conversation_id: str, title_hint: str = "") -> None:
+    existing = watch_tasks.get(conversation_id)
+    if existing and not existing.done():
+        return
+    watch_tasks[conversation_id] = asyncio.create_task(
+        watch_conversation(bot, chat_id, conversation_id, title_hint=title_hint)
+    )
+
+
+# ---------------------------------------------------------------------------
+# Command Handlers
+# ---------------------------------------------------------------------------
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb = _render_home(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+async def _render_chats_reply(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    convs = await ag_client.list_conversations(page_size=8)
+    active_id = cfg.get("active_conversation_id")
+    if not convs:
+        return "No Antigravity conversations found.", InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("🆕 Start Fresh Next Message", callback_data="chat:clear")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+            ]
+        )
+
+    lines = ["💬 Recent Antigravity Chats (tap to select):"]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for c in convs:
+        cid = c["id"]
+        label = _format_conv_label(c, active_id)
+        lines.append(f"• {cid[:8]} {label}")
+        buttons.append(
+            [
+                InlineKeyboardButton(label, callback_data=f"chat:use:{cid}"),
+                InlineKeyboardButton("👁 Watch", callback_data=f"chat:watch:{cid}"),
+            ]
+        )
+    buttons.append([InlineKeyboardButton("🆕 Start Fresh Next Message", callback_data="chat:clear")])
+    buttons.append([InlineKeyboardButton("⬅️ Back", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def cmd_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    try:
+        text, kb = await _render_chats_reply(cfg)
+        await update.effective_message.reply_text(text, reply_markup=kb)
+    except Exception as exc:
+        await update.effective_message.reply_text(f"❌ Error listing chats: {exc}")
+
+
+async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    cfg["active_conversation_id"] = None
+    save_config(cfg)
+    await update.effective_message.reply_text("🆕 Active chat cleared. Your next message will start a new Antigravity chat.")
+
+
+async def cmd_use(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /use <conversation_id_or_prefix>")
+        return
+    prefix = context.args[0].strip()
+    convs = await ag_client.list_conversations(page_size=30)
+    matches = [c for c in convs if c.get("id", "").startswith(prefix)]
+    if not matches:
+        await update.effective_message.reply_text(f"No conversation found matching `{prefix}`.")
+        return
+    conv = matches[0]
+    cid = conv["id"]
+    cfg = load_config()
+    cfg["active_conversation_id"] = cid
+    save_config(cfg)
+    title = (conv.get("annotations") or {}).get("title") or cid[:8]
+    await update.effective_message.reply_text(f"⭐ Active chat set to: {title} (`{cid[:8]}`)")
+    if (conv.get("state") or {}).get("runState") == "RUN_STATE_RUNNING":
+        start_watching(context.bot, update.effective_chat.id, cid, title_hint=title)
+
+
+async def cmd_watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    cid = cfg.get("active_conversation_id")
+    if context.args:
+        prefix = context.args[0].strip()
+        convs = await ag_client.list_conversations(page_size=30)
+        matches = [c for c in convs if c.get("id", "").startswith(prefix)]
+        if matches:
+            cid = matches[0]["id"]
+    if not cid:
+        await update.effective_message.reply_text("No active chat to watch. Use /chats to pick one.")
+        return
+    start_watching(context.bot, update.effective_chat.id, cid)
+
+
+async def cmd_stopwatch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    count = 0
+    for task in list(watch_tasks.values()):
+        if not task.done():
+            task.cancel()
+            count += 1
+    await update.effective_message.reply_text(f"🛑 Cancelled {count} active watcher(s).")
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    if not context.args:
+        await update.effective_message.reply_text(
+            f"Current model: {cfg.get('default_model', 'gemini-4-hydrogen-medium')}\n"
+            "Effort options: /model low | medium | high | extra_high\n"
+            "Tier aliases: /model flash | pro | flash_lite"
+        )
+        return
+    choice = context.args[0].strip().lower()
+    if choice in EFFORT_MODELS:
+        model_id = EFFORT_MODELS[choice][1]
+    elif choice in {"flash", "pro", "flash_lite"} or choice.startswith("gemini-"):
+        model_id = choice
+    else:
+        await update.effective_message.reply_text(
+            "Choose effort (low, medium, high, extra_high), tier (flash, pro, flash_lite), or a full model ID."
+        )
+        return
+    cfg["default_model"] = model_id
+    save_config(cfg)
+    await update.effective_message.reply_text(f"✅ Default model set to `{model_id}`.")
+
+
+async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    pc_info = await get_pc_status()
+    try:
+        ep = await ag_client.discover()
+        ag_str = f"Connected ({ep.address}, v{ep.version or '?'})"
+    except Exception as exc:
+        ag_str = f"Disconnected ({exc})"
+    active = cfg.get("active_conversation_id")
+    text = (
+        f"🖥 PC Status:\n{pc_info}\n\n"
+        f"🤖 Antigravity LS: {ag_str}\n"
+        f"⭐ Active Chat: {active[:8] if active else 'None'}\n"
+        f"🧠 Model: {cfg.get('default_model', 'flash')}"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Refresh", callback_data="menu:status"),
+                InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
+            ]
+        ]
+    )
+    return text, kb
+
+
+async def _render_usage(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    active_id = cfg.get("active_conversation_id")
+    stats = AntigravityClient.get_usage_summary(active_id)
+    act = stats["active"]
+    current_model = cfg.get("default_model", "flash")
+    text = (
+        "📊 Antigravity Local Usage & Model\n\n"
+        f"Default Model: {current_model}\n"
+        f"Today's Chats: {stats['today_chats']}\n"
+        f"Today's Tokens: {stats['today_input']:,} in / {stats['today_cached']:,} cached / {stats['today_output']:,} out\n"
+    )
+    if active_id:
+        text += (
+            f"\nActive Chat ({active_id[:8]} — {act['model']}):\n"
+            f"Tokens: {act['input']:,} in / {act['cached']:,} cached / {act['output']:,} out\n"
+        )
+    text += "\nNote: Remaining account quota % is not exposed by Antigravity's local API, so local transcript token totals are shown."
+
+    def e_btn(key: str) -> InlineKeyboardButton:
+        label, model_id = EFFORT_MODELS[key]
+        prefix = "✅ " if current_model == model_id else ""
+        return InlineKeyboardButton(f"{prefix}{label}", callback_data=f"model:{model_id}")
+
+    def m_btn(m: str) -> InlineKeyboardButton:
+        prefix = "✅ " if current_model == m else ""
+        return InlineKeyboardButton(f"{prefix}{m}", callback_data=f"model:{m}")
+
+    kb = InlineKeyboardMarkup(
+        [
+            [e_btn("low"), e_btn("medium"), e_btn("high"), e_btn("extra_high")],
+            [m_btn("flash_lite"), m_btn("flash"), m_btn("pro")],
+            [
+                InlineKeyboardButton("🔄 Refresh", callback_data="menu:usage"),
+                InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb = await _render_status(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb = await _render_usage(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb)
+
+
+async def cmd_perms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    await update.effective_message.reply_text(
+        "🔐 Bridge Permissions (tap to toggle):",
+        reply_markup=_perms_keyboard(cfg),
+    )
+
+
+async def cmd_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    if not cfg["permissions"].get("allow_screenshot"):
+        await update.effective_message.reply_text("🚫 Screenshot permission is OFF. Enable it in /perms.")
+        return
+    msg = await update.effective_message.reply_text("📸 Capturing screen...")
+    try:
+        img = await take_screenshot(SCREENSHOT_PATH)
+        with img.open("rb") as fh:
+            await context.bot.send_photo(chat_id=update.effective_chat.id, photo=fh)
+        await msg.delete()
+    except Exception as exc:
+        await msg.edit_text(f"❌ Screenshot failed: {exc}")
+
+
+async def cmd_get_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    if not cfg["permissions"].get("allow_files"):
+        await update.effective_message.reply_text("🚫 File transfer permission is OFF. Enable it in /perms.")
+        return
+    raw_path = " ".join(context.args).strip()
+    if not raw_path:
+        await update.effective_message.reply_text("Usage: /get <file_or_folder_path>")
+        return
+    status = await update.effective_message.reply_text("📦 Preparing file...")
+    try:
+        await send_file_to_chat(context.bot, update.effective_chat.id, raw_path)
+        await status.delete()
+    except Exception as exc:
+        await status.edit_text(f"❌ {exc}")
+
+
+async def cmd_shell(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    if not cfg["permissions"].get("allow_shell"):
+        await update.effective_message.reply_text("🚫 Shell permission is OFF. Enable it in /perms.")
+        return
+    command = update.effective_message.text.partition(" ")[2].strip()
+    if not command:
+        await update.effective_message.reply_text("Usage: /sh <powershell_command>")
+        return
+    status = await update.effective_message.reply_text("💻 Running...")
+    code, out = await run_shell(command, timeout=60)
+    await status.delete()
+    await send_long_message(
+        context.bot,
+        update.effective_chat.id,
+        f"Exit {code}:\n{out}",
+    )
+
+
+async def _prompt_power(update: Update, action: str) -> None:
+    cfg = load_config()
+    if not cfg["permissions"].get("allow_shutdown"):
+        await update.effective_message.reply_text("🚫 Power control permission is OFF. Enable it in /perms.")
+        return
+    if action in {"lock", "sleep"}:
+        res = await power_action(action)
+        await update.effective_message.reply_text(f"⚡ {res}")
+        return
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"✅ Yes, {action.upper()} now", callback_data=f"power:confirm:{action}"),
+                InlineKeyboardButton("❌ Cancel", callback_data="power:cancel"),
+            ]
+        ]
+    )
+    await update.effective_message.reply_text(
+        f"⚠️ Confirm PC {action.upper()}? This will execute immediately.",
+        reply_markup=kb,
+    )
+
+
+async def cmd_shutdown(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_authorized(update):
+        await _prompt_power(update, "shutdown")
+
+
+async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_authorized(update):
+        await _prompt_power(update, "restart")
+
+
+async def cmd_lock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_authorized(update):
+        await _prompt_power(update, "lock")
+
+
+async def cmd_sleep(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if is_authorized(update):
+        await _prompt_power(update, "sleep")
+
+
+async def _dispatch_to_antigravity(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    user_text: str,
+    force_new: bool = False,
+    title_override: str | None = None,
+) -> None:
+    cfg = load_config()
+    active_id = None if force_new else cfg.get("active_conversation_id")
+    project_id = cfg.get("project_id")
+    keep_title: str | None = title_override
+    prev_is_telegram = False
+
+    prompt_to_send = user_text
+    if active_id:
+        try:
+            prev_conv = await ag_client.get_conversation(active_id)
+            prev_ann = prev_conv.get("annotations") or {}
+            prev_meta = prev_conv.get("metadata") or {}
+            prev_st = prev_conv.get("state") or {}
+            prev_title = prev_ann.get("title") or prev_st.get("summary") or active_id[:8]
+            keep_title = prev_ann.get("title") or f"📱 {prev_title[:42]}"
+            project_id = prev_meta.get("projectId") or project_id
+            if project_id == "outside-of-project":
+                project_id = cfg.get("project_id")
+            tags = set(prev_meta.get("tags") or []) | set(prev_ann.get("tags") or [])
+            prev_is_telegram = "telegram" in tags
+
+            tpath, _ = AntigravityClient.transcript_paths(active_id)
+            prompt_to_send = (
+                f"[Telegram Bridge Continuation of '{prev_title}' ({active_id})]\n"
+                f"Prior transcript: {tpath}\n"
+                f"If the user asks to send a file back to Telegram, include "
+                f"[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
+                f"User message:\n{user_text}"
+            )
+        except Exception:
+            active_id = None
+
+    if not active_id:
+        if not keep_title:
+            clean_preview = " ".join(user_text.split())[:42]
+            keep_title = f"📱 {clean_preview}" if clean_preview else "📱 Telegram Chat"
+        prompt_to_send = (
+            "[Telegram Bridge Task]\n"
+            "If the user asks to send a file back to Telegram, include "
+            "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
+            f"User message:\n{user_text}"
+        )
+
+    try:
+        conv = await ag_client.create_conversation(
+            prompt_text=prompt_to_send,
+            title=keep_title,
+            model=cfg.get("default_model", "gemini-4-hydrogen-medium"),
+            tags=["telegram"],
+            project_id=project_id,
+        )
+    except Exception as exc:
+        await update.effective_message.reply_text(f"❌ Could not reach Antigravity: {exc}")
+        return
+
+    new_id = conv.get("id")
+    if new_id:
+        # Auto-archive the previous Telegram-tagged turn so the sidebar never floods
+        if active_id and prev_is_telegram and new_id != active_id:
+            try:
+                await ag_client.update_conversation(active_id, {"archived": True})
+            except Exception as exc:
+                logger.warning("Failed to archive old telegram turn %s: %s", active_id, exc)
+
+        cfg["active_conversation_id"] = new_id
+        save_config(cfg)
+        if cfg.get("auto_watch", True):
+            start_watching(
+                context.bot,
+                update.effective_chat.id,
+                new_id,
+                title_hint=keep_title or user_text[:40],
+            )
+        else:
+            await update.effective_message.reply_text(f"🚀 Started chat `{new_id[:8]}`. Use /watch to follow it.")
+
+
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    prompt = update.effective_message.text.partition(" ")[2].strip()
+    if not prompt:
+        await cmd_clear(update, context)
+        return
+    await _dispatch_to_antigravity(update, context, prompt, force_new=True)
+
+
+async def cmd_setproject(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    arg = (context.args[0].strip() if context.args else "").lower()
+    if arg == "clear":
+        cfg["project_id"] = None
+        save_config(cfg)
+        await update.effective_message.reply_text("✅ Default project cleared (using outside-of-project).")
+        return
+    if arg:
+        cfg["project_id"] = context.args[0].strip()
+        save_config(cfg)
+        await update.effective_message.reply_text(f"✅ Default project set to `{cfg['project_id']}`.")
+        return
+
+    active_id = cfg.get("active_conversation_id")
+    if not active_id:
+        await update.effective_message.reply_text(
+            "Select a chat in your target project first (/chats), then run /setproject (or /setproject clear)."
+        )
+        return
+    try:
+        conv = await ag_client.get_conversation(active_id)
+        pid = (conv.get("metadata") or {}).get("projectId")
+        if not pid or pid == "outside-of-project":
+            await update.effective_message.reply_text("Active chat is not inside a named Antigravity project.")
+            return
+        cfg["project_id"] = pid
+        save_config(cfg)
+        await update.effective_message.reply_text(f"✅ Bound Telegram chats to project `{pid}`.")
+    except Exception as exc:
+        await update.effective_message.reply_text(f"❌ Error reading active chat: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Callback & Message Handlers
+# ---------------------------------------------------------------------------
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    cfg = load_config()
+
+    if data == "menu:home":
+        text, kb = _render_home(cfg)
+        await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    elif data == "menu:chats":
+        text, kb = await _render_chats_reply(cfg)
+        await query.edit_message_text(text, reply_markup=kb)
+    elif data == "menu:status":
+        text, kb = await _render_status(cfg)
+        await query.edit_message_text(text, reply_markup=kb)
+    elif data == "menu:usage":
+        text, kb = await _render_usage(cfg)
+        await query.edit_message_text(text, reply_markup=kb)
+    elif data.startswith("model:"):
+        choice = data.split(":", 1)[1]
+        valid_ids = {v[1] for v in EFFORT_MODELS.values()} | {"flash", "pro", "flash_lite"}
+        if choice in valid_ids:
+            cfg["default_model"] = choice
+            save_config(cfg)
+        text, kb = await _render_usage(cfg)
+        await query.edit_message_text(text, reply_markup=kb)
+    elif data == "menu:screenshot":
+        if not cfg["permissions"].get("allow_screenshot"):
+            await query.message.reply_text("🚫 Screenshot permission is OFF.")
+            return
+        img = await take_screenshot(SCREENSHOT_PATH)
+        with img.open("rb") as fh:
+            await context.bot.send_photo(chat_id=query.message.chat_id, photo=fh)
+    elif data == "menu:perms":
+        await query.edit_message_text("🔐 Bridge Permissions:", reply_markup=_perms_keyboard(cfg))
+    elif data == "menu:new":
+        cfg["active_conversation_id"] = None
+        save_config(cfg)
+        await query.edit_message_text(
+            "🆕 Active chat cleared. Send your next message or voice note to start a fresh Antigravity chat!",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="menu:home")]]),
+        )
+    elif data == "menu:power":
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🔒 Lock", callback_data="power:quick:lock"),
+                    InlineKeyboardButton("😴 Sleep", callback_data="power:quick:sleep"),
+                ],
+                [
+                    InlineKeyboardButton("🔄 Restart", callback_data="power:ask:restart"),
+                    InlineKeyboardButton("⏻ Shutdown", callback_data="power:ask:shutdown"),
+                ],
+                [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+            ]
+        )
+        await query.edit_message_text("⚡ PC Power Controls:", reply_markup=kb)
+    elif data.startswith("power:quick:"):
+        action = data.split(":", 2)[2]
+        if not cfg["permissions"].get("allow_shutdown"):
+            await query.message.reply_text("🚫 Power permission is OFF.")
+            return
+        res = await power_action(action)
+        await query.message.reply_text(f"⚡ {res}")
+    elif data.startswith("power:ask:"):
+        action = data.split(":", 2)[2]
+        if not cfg["permissions"].get("allow_shutdown"):
+            await query.message.reply_text("🚫 Power permission is OFF.")
+            return
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"✅ Yes, {action.upper()} now", callback_data=f"power:confirm:{action}"),
+                    InlineKeyboardButton("❌ Cancel", callback_data="power:cancel"),
+                ]
+            ]
+        )
+        await query.message.reply_text(f"⚠️ Confirm PC {action.upper()}?", reply_markup=kb)
+    elif data.startswith("perm:"):
+        key = data.split(":", 1)[1]
+        if key == "auto_watch":
+            cfg["auto_watch"] = not cfg.get("auto_watch", True)
+        elif key in cfg["permissions"]:
+            cfg["permissions"][key] = not cfg["permissions"][key]
+        save_config(cfg)
+        await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
+    elif data == "chat:clear":
+        cfg["active_conversation_id"] = None
+        save_config(cfg)
+        await query.message.reply_text("🆕 Active chat cleared. Next message starts a fresh chat.")
+    elif data.startswith("chat:use:"):
+        cid = data.split(":", 2)[2]
+        cfg["active_conversation_id"] = cid
+        save_config(cfg)
+        await query.message.reply_text(f"⭐ Switched active chat to `{cid[:8]}`.")
+    elif data.startswith("chat:watch:"):
+        cid = data.split(":", 2)[2]
+        start_watching(context.bot, query.message.chat_id, cid)
+    elif data == "power:cancel":
+        await query.message.edit_text("❎ Power action cancelled.")
+    elif data.startswith("power:confirm:"):
+        action = data.split(":", 2)[2]
+        if not cfg["permissions"].get("allow_shutdown"):
+            await query.message.edit_text("🚫 Power permission is OFF.")
+            return
+        res = await power_action(action)
+        await query.message.edit_text(f"⚡ {res}")
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    text = (update.effective_message.text or "").strip()
+    if not text:
+        return
+
+    lower = text.lower()
+    if lower in {"shutdown pc", "shut down pc", "shut down my pc", "shutdown my pc"}:
+        await _prompt_power(update, "shutdown")
+        return
+    if lower in {"restart pc", "restart my pc", "reboot pc"}:
+        await _prompt_power(update, "restart")
+        return
+    if lower in {"lock pc", "lock my pc"}:
+        await _prompt_power(update, "lock")
+        return
+    if lower in {"take a screenshot", "screenshot"}:
+        await cmd_screenshot(update, context)
+        return
+
+    await _dispatch_to_antigravity(update, context, text, force_new=False)
+
+
+async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    if not cfg["permissions"].get("allow_files"):
+        await update.effective_message.reply_text("🚫 File transfer permission is OFF.")
+        return
+
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    msg = update.effective_message
+    if msg.document:
+        tg_file = await msg.document.get_file()
+        dest = INBOX_DIR / (msg.document.file_name or f"file_{tg_file.file_unique_id}")
+    elif msg.photo:
+        tg_file = await msg.photo[-1].get_file()
+        dest = INBOX_DIR / f"photo_{tg_file.file_unique_id}.jpg"
+    elif msg.voice:
+        tg_file = await msg.voice.get_file()
+        dest = INBOX_DIR / f"voice_{tg_file.file_unique_id}.ogg"
+    elif msg.audio:
+        tg_file = await msg.audio.get_file()
+        ext = Path(msg.audio.file_name or "audio.mp3").suffix or ".mp3"
+        dest = INBOX_DIR / f"audio_{tg_file.file_unique_id}{ext}"
+    else:
+        return
+
+    await tg_file.download_to_drive(custom_path=str(dest))
+    caption = (msg.caption or "").strip()
+    if msg.voice or msg.audio:
+        await msg.reply_text(f"🎙️ Voice note saved. Sending to Antigravity...")
+        prompt = (
+            f"The user sent a voice note saved at: {dest}\n"
+            "Read/listen to this audio file using read_file to understand their request, "
+            "then carry it out."
+        )
+        if caption:
+            prompt += f"\n\nAdditional caption:\n{caption}"
+        await _dispatch_to_antigravity(
+            update, context, prompt, force_new=False, title_override="📱 Voice Note"
+        )
+    elif caption:
+        await msg.reply_text(f"📥 Saved to `{dest}`. Forwarding to Antigravity...")
+        await _dispatch_to_antigravity(
+            update,
+            context,
+            f"User uploaded file to: {dest}\n\nCaption/Request:\n{caption}",
+            force_new=False,
+        )
+    else:
+        await msg.reply_text(f"📥 Saved to `{dest}`")
+
+
+async def post_init(application: Application) -> None:
+    await application.bot.set_my_commands(
+        [
+            BotCommand("start", "Show main menu & quick buttons"),
+            BotCommand("chats", "List & switch Antigravity chats"),
+            BotCommand("new", "Start a new Antigravity chat"),
+            BotCommand("clear", "Clear active chat"),
+            BotCommand("setproject", "Bind Telegram chats to active project"),
+            BotCommand("watch", "Watch active chat progress"),
+            BotCommand("stopwatch", "Stop watching chats"),
+            BotCommand("model", "Switch model (flash/pro/flash_lite)"),
+            BotCommand("usage", "Show local token usage & model"),
+            BotCommand("status", "PC, RAM & open apps status"),
+            BotCommand("screenshot", "Capture PC screen"),
+            BotCommand("get", "Send a file or zipped folder from PC"),
+            BotCommand("sh", "Run a PowerShell command"),
+            BotCommand("perms", "Toggle bridge permissions"),
+            BotCommand("lock", "Lock PC"),
+            BotCommand("sleep", "Sleep PC"),
+            BotCommand("restart", "Restart PC (with confirmation)"),
+            BotCommand("shutdown", "Shut down PC (with confirmation)"),
+        ]
+    )
+
+
+def main() -> None:
+    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("chats", cmd_chats))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("use", cmd_use))
+    app.add_handler(CommandHandler("setproject", cmd_setproject))
+    app.add_handler(CommandHandler("watch", cmd_watch))
+    app.add_handler(CommandHandler("stopwatch", cmd_stopwatch))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("usage", cmd_usage))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("perms", cmd_perms))
+    app.add_handler(CommandHandler("screenshot", cmd_screenshot))
+    app.add_handler(CommandHandler("get", cmd_get_file))
+    app.add_handler(CommandHandler("sendfile", cmd_get_file))
+    app.add_handler(CommandHandler("sh", cmd_shell))
+    app.add_handler(CommandHandler("shutdown", cmd_shutdown))
+    app.add_handler(CommandHandler("restart", cmd_restart))
+    app.add_handler(CommandHandler("lock", cmd_lock))
+    app.add_handler(CommandHandler("sleep", cmd_sleep))
+
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(
+        MessageHandler(
+            filters.Document.ALL | filters.PHOTO | filters.VOICE | filters.AUDIO,
+            on_file,
+        )
+    )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    logger.info("Starting Antigravity Telegram Bridge for user %s...", ALLOWED_USER_ID)
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()

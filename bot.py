@@ -10,16 +10,19 @@ Restricted strictly to ALLOWED_USER_ID. Supports:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import html
 import json
 import logging
 import os
 import re
+import socket
 from pathlib import Path
 from typing import Any
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -28,6 +31,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 from antigravity_client import AntigravityClient
 from pc_control import (
@@ -37,14 +41,18 @@ from pc_control import (
     run_shell,
     take_screenshot,
 )
+from tg_format import (
+    SEND_FILE_PATTERN,
+    chunk_markdown,
+    markdown_to_telegram_html,
+    strip_send_file_directives,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 INBOX_DIR = BASE_DIR / "inbox"
 SCREENSHOT_PATH = BASE_DIR / "inbox" / "latest_screenshot.png"
 PID_PATH = BASE_DIR / "bot.pid"
-
-SEND_FILE_PATTERN = re.compile(r"\[SEND_FILE:\s*([^\]]+)\]", re.IGNORECASE)
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -146,8 +154,28 @@ def chunk_text(text: str, limit: int = 3900) -> list[str]:
 async def send_long_message(
     bot, chat_id: int, text: str
 ) -> None:
-    for part in chunk_text(text):
-        await bot.send_message(chat_id=chat_id, text=part)
+    cleaned = strip_send_file_directives(text)
+    if not cleaned:
+        return
+    for part in chunk_markdown(cleaned):
+        html_part = markdown_to_telegram_html(part)
+        if not html_part:
+            continue
+        try:
+            if len(html_part) <= 4096:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=html_part,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            else:
+                for sub in chunk_text(part, limit=3900):
+                    await bot.send_message(chat_id=chat_id, text=sub)
+        except BadRequest as exc:
+            logger.warning("HTML send failed (%s), falling back to plain text", exc)
+            for sub in chunk_text(part, limit=3900):
+                await bot.send_message(chat_id=chat_id, text=sub)
 
 
 async def send_file_to_chat(bot, chat_id: int, raw_path: str, caption: str = "") -> None:
@@ -262,8 +290,8 @@ async def watch_conversation(
     prev_response = initial_state["last_response"]
 
     try:
-        for _ in range(360):  # up to ~18 minutes at 3s interval
-            await asyncio.sleep(3.0)
+        for step in range(540):  # up to ~17 minutes (1s fast poll initially, then 2s)
+            await asyncio.sleep(1.0 if step < 20 else 2.0)
             try:
                 conv = await ag_client.get_conversation(conversation_id)
             except Exception as exc:
@@ -277,7 +305,7 @@ async def watch_conversation(
             tstate = AntigravityClient.read_transcript_state(conversation_id)
             tools = tstate["tool_calls"]
 
-            if len(tools) > seen_tools:
+            if run_state != "RUN_STATE_IDLE" and len(tools) > seen_tools:
                 recent = tools[-5:]
                 tool_lines = "\n".join(
                     f"• {t['name']}" for t in recent
@@ -351,7 +379,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     cfg = load_config()
     text, kb = _render_home(cfg)
-    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    for attempt in range(2):
+        try:
+            await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            return
+        except (TimedOut, NetworkError) as exc:
+            if attempt == 0:
+                logger.warning("cmd_start transient error (%s), retrying...", exc)
+                await asyncio.sleep(0.5)
+            else:
+                raise
 
 
 async def _render_chats_reply(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
@@ -482,7 +519,7 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     pc_info = await get_pc_status()
     try:
-        ep = await ag_client.discover()
+        ep = await ag_client.discover(auto_launch=False)
         ag_str = f"Connected ({ep.address}, v{ep.version or '?'})"
     except Exception as exc:
         ag_str = f"Disconnected ({exc})"
@@ -683,6 +720,30 @@ async def _dispatch_to_antigravity(
     keep_title: str | None = title_override
     prev_is_telegram = False
 
+    launch_notice = None
+    if ag_client._endpoint is None:
+        try:
+            await ag_client.discover(auto_launch=False)
+        except Exception:
+            launch_notice = await update.effective_message.reply_text(
+                "🚀 Antigravity is closed — starting it in the background..."
+            )
+            try:
+                await ag_client.discover(auto_launch=True)
+            except Exception as exc:
+                if launch_notice:
+                    try:
+                        await launch_notice.edit_text(f"❌ Could not start Antigravity: {exc}")
+                    except Exception:
+                        pass
+                return
+
+    tg_style_note = (
+        "Formatting: The user is reading this in Telegram. Keep your reply clean, "
+        "concise, and minimal (short paragraphs, simple bullet points, no markdown "
+        "tables or file:// links; use bold or `code` sparingly)."
+    )
+
     prompt_to_send = user_text
     if active_id:
         try:
@@ -702,6 +763,7 @@ async def _dispatch_to_antigravity(
             prompt_to_send = (
                 f"[Telegram Bridge Continuation of '{prev_title}' ({active_id})]\n"
                 f"Prior transcript: {tpath}\n"
+                f"{tg_style_note}\n"
                 f"If the user asks to send a file back to Telegram, include "
                 f"[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
                 f"User message:\n{user_text}"
@@ -715,6 +777,7 @@ async def _dispatch_to_antigravity(
             keep_title = f"📱 {clean_preview}" if clean_preview else "📱 Telegram Chat"
         prompt_to_send = (
             "[Telegram Bridge Task]\n"
+            f"{tg_style_note}\n"
             "If the user asks to send a file back to Telegram, include "
             "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
             f"User message:\n{user_text}"
@@ -729,17 +792,31 @@ async def _dispatch_to_antigravity(
             project_id=project_id,
         )
     except Exception as exc:
+        if launch_notice:
+            try:
+                await launch_notice.delete()
+            except Exception:
+                pass
         await update.effective_message.reply_text(f"❌ Could not reach Antigravity: {exc}")
         return
 
+    if launch_notice:
+        try:
+            await launch_notice.delete()
+        except Exception:
+            pass
+
     new_id = conv.get("id")
     if new_id:
-        # Auto-archive the previous Telegram-tagged turn so the sidebar never floods
+        # Auto-archive the previous Telegram-tagged turn in the background
         if active_id and prev_is_telegram and new_id != active_id:
-            try:
-                await ag_client.update_conversation(active_id, {"archived": True})
-            except Exception as exc:
-                logger.warning("Failed to archive old telegram turn %s: %s", active_id, exc)
+            async def _archive_old(old_id: str) -> None:
+                try:
+                    await ag_client.update_conversation(old_id, {"archived": True})
+                except Exception as exc:
+                    logger.warning("Failed to archive old telegram turn %s: %s", old_id, exc)
+
+            asyncio.create_task(_archive_old(active_id))
 
         cfg["active_conversation_id"] = new_id
         save_config(cfg)
@@ -991,34 +1068,97 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(f"📥 Saved to `{dest}`")
 
 
-async def post_init(application: Application) -> None:
-    await application.bot.set_my_commands(
-        [
-            BotCommand("start", "Show main menu & quick buttons"),
-            BotCommand("chats", "List & switch Antigravity chats"),
-            BotCommand("new", "Start a new Antigravity chat"),
-            BotCommand("clear", "Clear active chat"),
-            BotCommand("setproject", "Bind Telegram chats to active project"),
-            BotCommand("watch", "Watch active chat progress"),
-            BotCommand("stopwatch", "Stop watching chats"),
-            BotCommand("model", "Switch model (flash/pro/flash_lite)"),
-            BotCommand("usage", "Show local token usage & model"),
-            BotCommand("status", "PC, RAM & open apps status"),
-            BotCommand("screenshot", "Capture PC screen"),
-            BotCommand("get", "Send a file or zipped folder from PC"),
-            BotCommand("sh", "Run a PowerShell command"),
-            BotCommand("perms", "Toggle bridge permissions"),
-            BotCommand("lock", "Lock PC"),
-            BotCommand("sleep", "Sleep PC"),
-            BotCommand("restart", "Restart PC (with confirmation)"),
-            BotCommand("shutdown", "Shut down PC (with confirmation)"),
-        ]
+async def _send_startup_ping(application: Application) -> None:
+    host = socket.gethostname()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    text = (
+        f"🟢 <b>PC Started &amp; Bridge Online</b>\n"
+        f"Host: <code>{html.escape(host)}</code>\n"
+        f"Time: <code>{now_str}</code>\n"
+        f"Antigravity Telegram Bridge initialized and is running smoothly."
     )
+    for attempt in range(4):
+        try:
+            await application.bot.send_message(
+                chat_id=ALLOWED_USER_ID,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+            logger.info("Sent startup ping to user %s", ALLOWED_USER_ID)
+            return
+        except (TimedOut, NetworkError) as exc:
+            if attempt < 3:
+                await asyncio.sleep(3 * (attempt + 1))
+            else:
+                logger.warning("Failed to send startup ping after retries: %s", exc)
+        except Exception as exc:
+            logger.warning("Failed to send startup ping: %s", exc)
+            return
+
+
+async def post_init(application: Application) -> None:
+    try:
+        await application.bot.set_my_commands(
+            [
+                BotCommand("start", "Show main menu & quick buttons"),
+                BotCommand("chats", "List & switch Antigravity chats"),
+                BotCommand("new", "Start a new Antigravity chat"),
+                BotCommand("clear", "Clear active chat"),
+                BotCommand("setproject", "Bind Telegram chats to active project"),
+                BotCommand("watch", "Watch active chat progress"),
+                BotCommand("stopwatch", "Stop watching chats"),
+                BotCommand("model", "Switch model (flash/pro/flash_lite)"),
+                BotCommand("usage", "Show local token usage & model"),
+                BotCommand("status", "PC, RAM & open apps status"),
+                BotCommand("screenshot", "Capture PC screen"),
+                BotCommand("get", "Send a file or zipped folder from PC"),
+                BotCommand("sh", "Run a PowerShell command"),
+                BotCommand("perms", "Toggle bridge permissions"),
+                BotCommand("lock", "Lock PC"),
+                BotCommand("sleep", "Sleep PC"),
+                BotCommand("restart", "Restart PC (with confirmation)"),
+                BotCommand("shutdown", "Shut down PC (with confirmation)"),
+            ]
+        )
+    except Exception as exc:
+        logger.warning("Failed to set bot commands during post_init: %s", exc)
+
+    asyncio.create_task(_send_startup_ping(application))
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if isinstance(context.error, (TimedOut, NetworkError)):
+        logger.warning("Telegram network/timeout error: %s", context.error)
+        return
+    logger.error("Unhandled exception while handling update:", exc_info=context.error)
 
 
 def main() -> None:
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
-    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    request = HTTPXRequest(
+        connection_pool_size=32,
+        connect_timeout=20.0,
+        read_timeout=20.0,
+        write_timeout=20.0,
+        pool_timeout=10.0,
+    )
+    get_updates_request = HTTPXRequest(
+        connection_pool_size=8,
+        connect_timeout=20.0,
+        read_timeout=30.0,
+        write_timeout=20.0,
+        pool_timeout=10.0,
+    )
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .request(request)
+        .get_updates_request(get_updates_request)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .build()
+    )
+    app.add_error_handler(error_handler)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))

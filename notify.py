@@ -8,6 +8,8 @@ from pathlib import Path
 
 import httpx
 
+from tg_format import markdown_to_telegram_html
+
 BASE_DIR = Path(__file__).resolve().parent
 
 
@@ -31,34 +33,52 @@ def main() -> None:
     parser.add_argument("message", nargs="?", default="", help="Message or caption text")
     parser.add_argument("--file", "-f", help="Path to a file to send as a document")
     parser.add_argument("--photo", "-p", help="Path to an image to send as a photo")
+    parser.add_argument("--raw", action="store_true", help="Send plain text without HTML formatting")
     args = parser.parse_args()
 
     api_base = f"https://api.telegram.org/bot{token}"
+    formatted = args.message if args.raw else markdown_to_telegram_html(args.message)
+    parse_mode = None if args.raw else "HTML"
 
     with httpx.Client(timeout=60.0) as client:
         if args.photo:
             p = Path(args.photo)
+            data: dict[str, object] = {"chat_id": chat_id, "caption": formatted[:1024]}
+            if parse_mode:
+                data["parse_mode"] = parse_mode
             with p.open("rb") as fh:
                 resp = client.post(
                     f"{api_base}/sendPhoto",
-                    data={"chat_id": chat_id, "caption": args.message[:1024]},
+                    data=data,
                     files={"photo": (p.name, fh)},
                 )
         elif args.file:
             p = Path(args.file)
+            data = {"chat_id": chat_id, "caption": formatted[:1024]}
+            if parse_mode:
+                data["parse_mode"] = parse_mode
             with p.open("rb") as fh:
                 resp = client.post(
                     f"{api_base}/sendDocument",
-                    data={"chat_id": chat_id, "caption": args.message[:1024]},
+                    data=data,
                     files={"document": (p.name, fh)},
                 )
         else:
             if not args.message:
                 raise SystemExit("Provide a message, --file, or --photo.")
-            resp = client.post(
-                f"{api_base}/sendMessage",
-                json={"chat_id": chat_id, "text": args.message[:4096]},
-            )
+            payload: dict[str, object] = {
+                "chat_id": chat_id,
+                "text": formatted[:4096],
+                "disable_web_page_preview": True,
+            }
+            if parse_mode:
+                payload["parse_mode"] = parse_mode
+            resp = client.post(f"{api_base}/sendMessage", json=payload)
+            if resp.status_code == 400 and parse_mode:
+                resp = client.post(
+                    f"{api_base}/sendMessage",
+                    json={"chat_id": chat_id, "text": args.message[:4096]},
+                )
         resp.raise_for_status()
         print("Sent to Telegram.")
 

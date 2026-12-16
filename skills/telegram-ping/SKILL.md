@@ -24,3 +24,11 @@ installation directory:
   ```powershell
   python "<REPO_DIR>\notify.py" --photo "C:\path\to\preview.png" "Preview"
   ```
+
+## Formatting Guidelines for Telegram
+- Keep messages **clean, concise, and minimal** — Telegram is read on a phone.
+- `notify.py` automatically converts Markdown (`**bold**`, `*italic*`,
+  `` `code` ``, ```` ```pre``` ````, `- bullets`, `> quotes`, `[label](url)`)
+  into Telegram HTML (pass `--raw` to send unformatted plain text).
+- Avoid markdown tables, heavy `###` heading chains, and `file:///` links
+  (local paths should be written as plain filenames or `` `code` ``).

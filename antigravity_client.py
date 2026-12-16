@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import json
 import os
+import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,11 +53,67 @@ class LSEndpoint:
     version: str | None = None
 
 
+def _find_antigravity_exe() -> Path | None:
+    """Locate the Antigravity desktop executable on Windows."""
+    env_exe = os.environ.get("ANTIGRAVITY_EXE")
+    candidates = [
+        Path(env_exe) if env_exe else None,
+        Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+        / "Programs"
+        / "Antigravity"
+        / "Antigravity.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Antigravity"
+        / "Antigravity.exe",
+    ]
+    for path in candidates:
+        if path and path.is_file():
+            return path
+    return None
+
+
+def _launch_antigravity_minimized(exe_path: Path) -> None:
+    """Launch Antigravity.exe minimized without stealing focus."""
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+    creationflags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    subprocess.Popen(
+        [str(exe_path)],
+        cwd=str(exe_path.parent),
+        startupinfo=startupinfo,
+        creationflags=creationflags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 class AntigravityClient:
     """Async client for Antigravity's ConversationService and local transcripts."""
 
     def __init__(self) -> None:
         self._endpoint: LSEndpoint | None = None
+        self._launch_lock = asyncio.Lock()
+        self._last_launch_attempt: float = 0.0
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=15.0,
+                trust_env=False,
+                limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            )
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
 
     def _headers(self, endpoint: LSEndpoint) -> dict[str, str]:
         return {
@@ -66,16 +125,19 @@ class AntigravityClient:
     async def _probe(self, endpoint: LSEndpoint) -> bool:
         url = f"http://{endpoint.address}/product.v1.ConversationService/ListConversations"
         try:
-            async with httpx.AsyncClient(timeout=2.5, trust_env=False) as client:
-                resp = await client.post(
-                    url, headers=self._headers(endpoint), json={"pageSize": 1}
-                )
-                return resp.status_code == 200
+            client = self._get_client()
+            resp = await client.post(
+                url,
+                headers=self._headers(endpoint),
+                json={"pageSize": 1},
+                timeout=2.5,
+            )
+            return resp.status_code == 200
         except Exception:
             return False
 
-    async def discover(self, force: bool = False) -> LSEndpoint:
-        """Find the active Antigravity language server endpoint."""
+    async def _scan_endpoints(self, force: bool = False) -> LSEndpoint | None:
+        """Check cached, env, and daemon hub files for a live language server."""
         if self._endpoint and not force:
             if await self._probe(self._endpoint):
                 return self._endpoint
@@ -117,6 +179,37 @@ class AntigravityClient:
                 if await self._probe(ep):
                     self._endpoint = ep
                     return ep
+        return None
+
+    async def discover(
+        self,
+        force: bool = False,
+        auto_launch: bool = True,
+        wait_seconds: float = 35.0,
+    ) -> LSEndpoint:
+        """Find the active Antigravity language server, auto-launching if needed."""
+        ep = await self._scan_endpoints(force=force)
+        if ep:
+            return ep
+
+        if auto_launch and os.name == "nt":
+            exe_path = _find_antigravity_exe()
+            if exe_path:
+                async with self._launch_lock:
+                    ep = await self._scan_endpoints(force=True)
+                    if ep:
+                        return ep
+                    now = time.monotonic()
+                    if now - self._last_launch_attempt > 15.0:
+                        self._last_launch_attempt = now
+                        _launch_antigravity_minimized(exe_path)
+
+                    deadline = time.monotonic() + wait_seconds
+                    while time.monotonic() < deadline:
+                        await asyncio.sleep(1.0)
+                        ep = await self._scan_endpoints(force=True)
+                        if ep:
+                            return ep
 
         raise RuntimeError(
             "Could not connect to a running Antigravity Language Server. "
@@ -124,16 +217,25 @@ class AntigravityClient:
         )
 
     async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        ep = await self.discover()
+        ep = self._endpoint or await self.discover()
+        client = self._get_client()
         url = f"http://{ep.address}/product.v1.ConversationService/{method}"
-        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as client:
+        try:
             resp = await client.post(url, headers=self._headers(ep), json=payload)
-            if resp.status_code in (401, 403):
-                ep = await self.discover(force=True)
-                url = f"http://{ep.address}/product.v1.ConversationService/{method}"
-                resp = await client.post(url, headers=self._headers(ep), json=payload)
-            resp.raise_for_status()
-            return resp.json()
+        except httpx.RequestError:
+            self._endpoint = None
+            ep = await self.discover(force=True)
+            url = f"http://{ep.address}/product.v1.ConversationService/{method}"
+            resp = await client.post(url, headers=self._headers(ep), json=payload)
+
+        if resp.status_code in (401, 403):
+            self._endpoint = None
+            ep = await self.discover(force=True)
+            url = f"http://{ep.address}/product.v1.ConversationService/{method}"
+            resp = await client.post(url, headers=self._headers(ep), json=payload)
+
+        resp.raise_for_status()
+        return resp.json()
 
     async def list_conversations(
         self, page_size: int = 15, include_archived: bool = False

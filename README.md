@@ -10,15 +10,10 @@ Control your local **Google Antigravity** desktop instance and PC from Telegram.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    TG["Telegram (Mobile / Desktop)"] <-->|"Bot API (Restricted to ALLOWED_USER_ID)"| BOT["Local Bridge (bot.py)"]
-    BOT <-->|"127.0.0.1 ConversationService"| LS["Antigravity Desktop App"]
-    BOT -->|"Reads progress & output"| LOG["Local transcript.jsonl"]
-    BOT -->|"Permission-gated"| PC["Windows PC (Status / Files / Power)"]
-```
+![Antigravity Telegram Companion Architecture](assets/architecture.png)
 
-- **Local-only Antigravity integration:** Discovers the running Antigravity Language Server via `~/.gemini/antigravity/daemon/hub_*.json` and calls `ConversationService` locally. Never extracts, proxies, or touches Google OAuth tokens.
+- **Local-only Antigravity integration:** Discovers the running Antigravity Language Server via `~/.gemini/antigravity/daemon/hub_*.json` (or auto-launches Antigravity minimized if closed) and calls `ConversationService` locally. Never extracts, proxies, or touches Google OAuth tokens.
+- **Clean Telegram formatting:** Converts Antigravity Markdown into clean, mobile-friendly Telegram HTML with balanced code-block chunking.
 - **Clean sidebar management:** Automatically archives prior Telegram-tagged continuation turns so your Antigravity sidebar stays uncluttered.
 - **Single-user locked:** Every update, callback, and file upload is strictly gated to `ALLOWED_USER_ID` in private DM only.
 

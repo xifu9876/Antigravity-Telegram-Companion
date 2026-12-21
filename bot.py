@@ -170,6 +170,51 @@ def save_config(cfg: dict[str, Any]) -> None:
 
 ag_client = AntigravityClient()
 watch_tasks: dict[str, asyncio.Task[None]] = {}
+CHATS_PER_PAGE = 8
+CHATS_CACHE_TTL = 15.0
+_chats_cache: dict[str, Any] = {"items": [], "fetched_at": 0.0}
+
+
+def _fmt_tok(count: int) -> str:
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.2f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}k"
+    return str(count)
+
+
+def _ascii_table(headers: list[str], rows: list[list[str]]) -> str:
+    """Render a compact aligned monospaced table suitable for Telegram <pre> blocks."""
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+    fmt_row = lambda r: " | ".join(
+        str(r[i] if i < len(r) else "").ljust(widths[i]) for i in range(len(widths))
+    ).rstrip()
+    sep = "-+-".join("-" * w for w in widths)
+    lines = [fmt_row(headers), sep] + [fmt_row(r) for r in rows]
+    return "\n".join(lines)
+
+
+def _parse_pc_status_kv(raw: str) -> tuple[dict[str, str], str]:
+    """Parse key:value pairs out of pc_control.get_pc_status() text."""
+    kv: dict[str, str] = {}
+    open_apps = ""
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("Open Apps:"):
+            open_apps = line.partition(":")[2].strip()
+            continue
+        for part in line.split("|"):
+            part = part.strip()
+            if ":" in part:
+                k, _, v = part.partition(":")
+                kv[k.strip()] = v.strip()
+    return kv, open_apps
 
 
 def is_authorized(update: Update) -> bool:
@@ -273,30 +318,36 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
 
 def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
     active = cfg.get("active_conversation_id")
-    active_str = html.escape(active[:8]) if active else "None (next message starts a new chat)"
-    model_str = html.escape(str(cfg.get("default_model", "flash")))
+    active_str = html.escape(active[:8]) if active else "None (next msg starts new)"
+    model_str = html.escape(str(cfg.get("default_model", "gemini-helium-medium")))
+    rich_on = bool(cfg.get("rich_messages", True))
+    mode_badge = "Rich" if rich_on else "Compact"
     text = (
         "🤖 <b>Antigravity Personal Bridge</b>\n"
-        f"Active chat: <code>{active_str}</code>\n"
-        f"Default model: <code>{model_str}</code>\n\n"
+        f"Active: <code>{active_str}</code>  ·  Mode: <code>{mode_badge}</code>\n"
+        f"Model: <code>{model_str}</code>\n\n"
         "<blockquote expandable>"
-        "<b>Commands Reference</b>\n"
-        "/chats — List &amp; switch Antigravity chats\n"
+        "<b>Commands Reference</b>\n\n"
+        "<b>Chats &amp; Agent</b>\n"
+        "/chats — Browse &amp; switch chats (paginated)\n"
         "/new &lt;prompt&gt; — Start a fresh chat\n"
         "/use &lt;id&gt; — Switch active chat (or /clear)\n"
+        "/setproject — Bind chats to active project\n"
         "/watch — Watch active chat progress\n"
         "/stopwatch — Stop watching chats\n"
-        "/model &lt;flash|pro|flash_lite&gt; — Set model\n"
-        "/usage — Token usage &amp; model stats\n"
-        "/status — PC, RAM &amp; open apps status\n"
+        "/model [name] — Switch model or effort\n"
+        "/usage — Token usage &amp; model quotas\n\n"
+        "<b>PC &amp; Files</b>\n"
+        "/status — PC, RAM &amp; open apps\n"
+        "/vol [0-100|up|down|mute] — Volume\n"
+        "/screenshot — Capture screen silently\n"
         "/get &lt;path&gt; — Send file or folder (.zip)\n"
-        "/screenshot — Capture PC screen silently\n"
-        "/vol [0-100|up|down|mute] — Native PC volume\n"
         "/sh &lt;cmd&gt; — Run PowerShell command\n"
-        "/settings — Formatting, updates &amp; permissions\n"
+        "/lock · /sleep · /restart · /shutdown\n\n"
+        "<b>System</b>\n"
+        "/settings — Formatting, updates &amp; perms\n"
         "/perms — Toggle permissions\n"
-        "/update — Check &amp; install GitHub updates\n"
-        "/lock /sleep /restart /shutdown — PC power"
+        "/update — Check &amp; install GitHub updates"
         "</blockquote>"
     )
     return text, _main_menu_keyboard()
@@ -613,32 +664,109 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 raise
 
 
-async def _render_chats_reply(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
-    convs = await ag_client.list_conversations(page_size=8)
+def _render_perms(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool(cfg.get("rich_messages", True))
+    perms = cfg["permissions"]
+    kb = _perms_keyboard(cfg)
+    if use_rich:
+        rows = [
+            ["Shell (/sh)", "ON" if perms.get("allow_shell") else "OFF"],
+            ["Power", "ON" if perms.get("allow_shutdown") else "OFF"],
+            ["Files", "ON" if perms.get("allow_files") else "OFF"],
+            ["Screenshot", "ON" if perms.get("allow_screenshot") else "OFF"],
+        ]
+        table = html.escape(_ascii_table(["Permission", "State"], rows))
+        text = f"🔐 <b>Bridge Permissions</b>\n<pre>{table}</pre>\nTap a button below to toggle."
+        return text, kb, ParseMode.HTML
+    return "🔐 Bridge Permissions (tap to toggle):", kb, None
+
+
+async def _get_chats_cached(force_refresh: bool = False) -> list[dict[str, Any]]:
+    now = asyncio.get_running_loop().time()
+    if (
+        not force_refresh
+        and _chats_cache["items"]
+        and (now - float(_chats_cache["fetched_at"])) < CHATS_CACHE_TTL
+    ):
+        return _chats_cache["items"]
+    convs = await ag_client.list_all_conversations(max_items=100)
+    _chats_cache["items"] = convs
+    _chats_cache["fetched_at"] = now
+    return convs
+
+
+async def _render_chats_reply(
+    cfg: dict[str, Any],
+    page: int = 0,
+    force_refresh: bool = False,
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool(cfg.get("rich_messages", True))
+    convs = await _get_chats_cached(force_refresh=force_refresh)
     active_id = cfg.get("active_conversation_id")
     if not convs:
-        return "No Antigravity conversations found.", InlineKeyboardMarkup(
+        empty_kb = InlineKeyboardMarkup(
             [
                 [InlineKeyboardButton("🆕 Start Fresh Next Message", callback_data="chat:clear")],
                 [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
             ]
         )
+        return "No Antigravity conversations found.", empty_kb, None
 
-    lines = ["💬 Recent Antigravity Chats (tap to select):"]
+    total = len(convs)
+    total_pages = max(1, (total + CHATS_PER_PAGE - 1) // CHATS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+    start = page * CHATS_PER_PAGE
+    slice_convs = convs[start : start + CHATS_PER_PAGE]
+
     buttons: list[list[InlineKeyboardButton]] = []
-    for c in convs:
+    table_rows: list[list[str]] = []
+    plain_lines = [f"💬 Antigravity Chats — Page {page + 1}/{total_pages} ({total} total):"]
+
+    for idx, c in enumerate(slice_convs, start=start + 1):
         cid = c["id"]
         label = _format_conv_label(c, active_id)
-        lines.append(f"• {cid[:8]} {label}")
+        ann = c.get("annotations") or {}
+        st = c.get("state") or {}
+        raw_title = " ".join((ann.get("title") or st.get("summary") or cid[:8]).split())
+        status_str = "RUN" if st.get("runState") == "RUN_STATE_RUNNING" else "idle"
+        mark = "*" if cid == active_id else " "
+        table_rows.append([f"{idx}{mark}", cid[:8], status_str, raw_title[:20]])
+        plain_lines.append(f"• {cid[:8]} {label}")
         buttons.append(
             [
                 InlineKeyboardButton(label, callback_data=f"chat:use:{cid}"),
                 InlineKeyboardButton("👁 Watch", callback_data=f"chat:watch:{cid}"),
             ]
         )
-    buttons.append([InlineKeyboardButton("🆕 Start Fresh Next Message", callback_data="chat:clear")])
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"chats:page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(f"{page + 1} / {total_pages}", callback_data="noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"chats:page:{page + 1}"))
+        buttons.append(nav_row)
+
+    buttons.append(
+        [
+            InlineKeyboardButton("🆕 New Chat", callback_data="chat:clear"),
+            InlineKeyboardButton("🔄 Refresh", callback_data=f"chats:refresh:{page}"),
+        ]
+    )
     buttons.append([InlineKeyboardButton("⬅️ Back", callback_data="menu:home")])
-    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+    if use_rich:
+        table = html.escape(_ascii_table(["#", "ID", "St", "Title"], table_rows))
+        text = (
+            f"💬 <b>Antigravity Chats</b> · Page <code>{page + 1}/{total_pages}</code> "
+            f"(<code>{total}</code> total)\n"
+            f"<pre>{table}</pre>\n"
+            "Tap a chat to select or <b>Watch</b>."
+        )
+        return text, InlineKeyboardMarkup(buttons), ParseMode.HTML
+
+    return "\n".join(plain_lines), InlineKeyboardMarkup(buttons), None
 
 
 async def cmd_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -646,8 +774,8 @@ async def cmd_chats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     cfg = load_config()
     try:
-        text, kb = await _render_chats_reply(cfg)
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        text, kb, pm = await _render_chats_reply(cfg, page=0, force_refresh=True)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
     except Exception as exc:
         await update.effective_message.reply_text(f"❌ Error listing chats: {exc}")
 
@@ -717,13 +845,13 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     cfg = load_config()
     if not context.args:
-        text, kb = await _render_usage(cfg, force_refresh=False)
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        text, kb, pm = await _render_usage(cfg, force_refresh=False)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
         return
     choice = context.args[0].strip().lower()
     if choice == "refresh":
-        text, kb = await _render_usage(cfg, force_refresh=True)
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        text, kb, pm = await _render_usage(cfg, force_refresh=True)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
         return
     catalog = await ag_client.get_available_models(force=False)
     current_model = cfg.get("default_model", catalog.get("default_model_id", "gemini-helium-medium"))
@@ -739,20 +867,18 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(f"✅ Default model set to `{model_id}`.")
 
 
-async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool(cfg.get("rich_messages", True))
     pc_info = await get_pc_status()
     try:
         ep = await ag_client.discover(auto_launch=False)
         ag_str = f"Connected ({ep.address}, v{ep.version or '?'})"
+        ag_short = f"Online v{ep.version or '?'}"
     except Exception as exc:
         ag_str = f"Disconnected ({exc})"
+        ag_short = "Offline"
     active = cfg.get("active_conversation_id")
-    text = (
-        f"🖥 PC Status:\n{pc_info}\n\n"
-        f"🤖 Antigravity LS: {ag_str}\n"
-        f"⭐ Active Chat: {active[:8] if active else 'None'}\n"
-        f"🧠 Model: {cfg.get('default_model', 'flash')}"
-    )
+    model = str(cfg.get("default_model", "gemini-helium-medium"))
     kb = InlineKeyboardMarkup(
         [
             [
@@ -761,12 +887,44 @@ async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
             ]
         ]
     )
-    return text, kb
+
+    if use_rich:
+        kv, open_apps = _parse_pc_status_kv(pc_info)
+        sys_rows = [
+            ["CPU", kv.get("CPU", "?")],
+            ["RAM", kv.get("RAM", "?")],
+            ["Disk C", kv.get("Disk C", "?")],
+            ["Uptime", kv.get("Uptime", "?")],
+            ["Power", kv.get("Power", "?")],
+            ["Bot RAM", kv.get("Bot RAM", "?")],
+            ["AG RAM", kv.get("Antigravity RAM", "?")],
+        ]
+        sys_table = html.escape(_ascii_table(["Metric", "Value"], sys_rows))
+        apps_block = f"\n<b>Open Apps:</b> {html.escape(open_apps)}" if open_apps else ""
+        host = html.escape(kv.get("Host", "PC"))
+        text = (
+            f"🖥 <b>PC Status</b> · <code>{host}</code>\n"
+            f"<pre>{sys_table}</pre>"
+            f"{apps_block}\n\n"
+            f"<b>Antigravity:</b> <code>{html.escape(ag_short)}</code>\n"
+            f"<b>Active Chat:</b> <code>{html.escape(active[:8] if active else 'None')}</code>\n"
+            f"<b>Model:</b> <code>{html.escape(model)}</code>"
+        )
+        return text, kb, ParseMode.HTML
+
+    text = (
+        f"🖥 PC Status:\n{pc_info}\n\n"
+        f"🤖 Antigravity LS: {ag_str}\n"
+        f"⭐ Active Chat: {active[:8] if active else 'None'}\n"
+        f"🧠 Model: {model}"
+    )
+    return text, kb, None
 
 
 async def _render_usage(
     cfg: dict[str, Any], force_refresh: bool = False
-) -> tuple[str, InlineKeyboardMarkup]:
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool(cfg.get("rich_messages", True))
     active_id = cfg.get("active_conversation_id")
     stats = AntigravityClient.get_usage_summary(active_id)
     act = stats["active"]
@@ -774,27 +932,22 @@ async def _render_usage(
     current_model = cfg.get("default_model", catalog.get("default_model_id", "gemini-helium-medium"))
     source = catalog.get("source", "live")
     source_note = {"live": "live", "cache": "cached", "fallback": "offline fallback"}.get(source, source)
-
-    text = (
-        "📊 Antigravity Models & Usage\n\n"
-        f"Default Model: {current_model}\n"
-        f"Catalog: {source_note} ({len([m for m in catalog.get('models', []) if not m.get('disabled')])} available)\n"
-        f"Today's Chats: {stats['today_chats']}\n"
-        f"Today's Tokens: {stats['today_input']:,} in / {stats['today_cached']:,} cached / {stats['today_output']:,} out\n"
-    )
-    if active_id:
-        text += (
-            f"\nActive Chat ({active_id[:8]} — {act['model']}):\n"
-            f"Tokens: {act['input']:,} in / {act['cached']:,} cached / {act['output']:,} out\n"
-        )
+    available_count = len([m for m in catalog.get("models", []) if not m.get("disabled")])
 
     rows: list[list[InlineKeyboardButton]] = []
     enabled_families = [f for f in (catalog.get("families") or []) if not f.get("disabled")]
+    model_table_rows: list[list[str]] = []
+
     if enabled_families:
         for fam in enabled_families:
             badge = " ✨" if fam.get("tag") == "New" else ""
             q = fam.get("quota_remaining")
             q_str = f" · {round(float(q) * 100)}% left" if isinstance(q, (int, float)) else ""
+            q_cell = f"{round(float(q) * 100)}%" if isinstance(q, (int, float)) else "n/a"
+            is_active_fam = any(l["id"] == current_model for l in fam.get("levels") or [])
+            mark = "*" if is_active_fam else " "
+            fam_name = fam["display_name"].replace("Gemini ", "G-")
+            model_table_rows.append([f"{fam_name[:14]}{mark}", q_cell, "New" if fam.get("tag") == "New" else "OK"])
             rows.append(
                 [InlineKeyboardButton(f"{fam['display_name']}{badge}{q_str}", callback_data="noop")]
             )
@@ -812,6 +965,11 @@ async def _render_usage(
 
     enabled_extras = [m for m in (catalog.get("extras") or []) if not m.get("disabled")]
     if enabled_extras:
+        for m in enabled_extras:
+            q = m.get("quota_remaining")
+            q_cell = f"{round(float(q) * 100)}%" if isinstance(q, (int, float)) else "n/a"
+            mark = "*" if current_model == m["id"] else " "
+            model_table_rows.append([f"{m['label'][:14]}{mark}", q_cell, "OK"])
         for i in range(0, len(enabled_extras), 2):
             rows.append(
                 [
@@ -824,8 +982,6 @@ async def _render_usage(
             )
 
     locked = [m["label"] for m in (catalog.get("models") or []) if m.get("disabled")]
-    if locked:
-        text += f"\nPlan-locked: {', '.join(locked)}"
 
     rows.append(
         [
@@ -842,19 +998,67 @@ async def _render_usage(
             InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
         ]
     )
-    return text, InlineKeyboardMarkup(rows)
+
+    if use_rich:
+        tok_rows = [
+            [
+                "Today",
+                _fmt_tok(stats["today_input"]),
+                _fmt_tok(stats["today_cached"]),
+                _fmt_tok(stats["today_output"]),
+            ]
+        ]
+        if active_id:
+            tok_rows.append(
+                [
+                    active_id[:8],
+                    _fmt_tok(act["input"]),
+                    _fmt_tok(act["cached"]),
+                    _fmt_tok(act["output"]),
+                ]
+            )
+        tok_table = html.escape(_ascii_table(["Scope", "In", "Cache", "Out"], tok_rows))
+        parts = [
+            "📊 <b>Antigravity Models &amp; Usage</b>",
+            f"Default: <code>{html.escape(current_model)}</code>",
+            f"Catalog: <code>{html.escape(source_note)}</code> ({available_count} avail)  ·  Today: <code>{stats['today_chats']}</code> chats",
+            f"\n<b>Token Usage</b>\n<pre>{tok_table}</pre>",
+        ]
+        if model_table_rows:
+            m_table = html.escape(_ascii_table(["Model", "Quota", "Tag"], model_table_rows))
+            parts.append(f"<b>Available Models</b> (<code>*</code> active)\n<pre>{m_table}</pre>")
+        if locked:
+            locked_esc = html.escape(", ".join(locked))
+            parts.append(f"<i>Plan-locked: {locked_esc}</i>")
+        return "\n".join(parts), InlineKeyboardMarkup(rows), ParseMode.HTML
+
+    text = (
+        "📊 Antigravity Models & Usage\n\n"
+        f"Default Model: {current_model}\n"
+        f"Catalog: {source_note} ({available_count} available)\n"
+        f"Today's Chats: {stats['today_chats']}\n"
+        f"Today's Tokens: {stats['today_input']:,} in / {stats['today_cached']:,} cached / {stats['today_output']:,} out\n"
+    )
+    if active_id:
+        text += (
+            f"\nActive Chat ({active_id[:8]} — {act['model']}):\n"
+            f"Tokens: {act['input']:,} in / {act['cached']:,} cached / {act['output']:,} out\n"
+        )
+    if locked:
+        text += f"\nPlan-locked: {', '.join(locked)}"
+    return text, InlineKeyboardMarkup(rows), None
 
 
-async def _render_volume(state: tuple[int, bool] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+async def _render_volume(
+    state: tuple[int, bool] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool((cfg if cfg is not None else load_config()).get("rich_messages", True))
     level, muted = state if state is not None else await get_volume_state()
     filled = round(level / 10)
     bar = "█" * filled + "░" * (10 - filled)
     icon = "🔇" if muted or level == 0 else ("🔉" if level < 50 else "🔊")
     status = "Muted" if muted else "Active"
-    text = (
-        f"{icon} PC Volume Control\n\n"
-        f"Level: {bar} {level}% ({status})"
-    )
     mute_label = "🔊 Unmute" if muted else "🔇 Mute"
     kb = InlineKeyboardMarkup(
         [
@@ -878,16 +1082,27 @@ async def _render_volume(state: tuple[int, bool] | None = None) -> tuple[str, In
             ],
         ]
     )
-    return text, kb
+    if use_rich:
+        text = (
+            f"{icon} <b>PC Volume Control</b>\n\n"
+            f"<pre>{bar}  {level:>3}%  ({status})</pre>"
+        )
+        return text, kb, ParseMode.HTML
+    text = (
+        f"{icon} PC Volume Control\n\n"
+        f"Level: {bar} {level}% ({status})"
+    )
+    return text, kb, None
 
 
 async def cmd_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
+    cfg = load_config()
     args = [a.strip().lower().rstrip("%") for a in context.args if a.strip()]
     if not args:
-        text, kb = await _render_volume()
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        text, kb, pm = await _render_volume(cfg=cfg)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
         return
     arg = args[0]
     try:
@@ -912,8 +1127,8 @@ async def cmd_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "Usage: /vol [0-100 | +10 | -10 | up | down | mute | unmute]"
             )
             return
-        text, kb = await _render_volume(state)
-        await update.effective_message.reply_text(text, reply_markup=kb)
+        text, kb, pm = await _render_volume(state, cfg=cfg)
+        await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
     except Exception as exc:
         await update.effective_message.reply_text(f"❌ Volume error: {exc}")
 
@@ -922,26 +1137,24 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not is_authorized(update):
         return
     cfg = load_config()
-    text, kb = await _render_status(cfg)
-    await update.effective_message.reply_text(text, reply_markup=kb)
+    text, kb, pm = await _render_status(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
 
 
 async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
     cfg = load_config()
-    text, kb = await _render_usage(cfg)
-    await update.effective_message.reply_text(text, reply_markup=kb)
+    text, kb, pm = await _render_usage(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
 
 
 async def cmd_perms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
     cfg = load_config()
-    await update.effective_message.reply_text(
-        "🔐 Bridge Permissions (tap to toggle):",
-        reply_markup=_perms_keyboard(cfg),
-    )
+    text, kb, pm = _render_perms(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=pm)
 
 
 async def cmd_screenshot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1298,14 +1511,43 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         text, kb = _render_home(cfg)
         await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
     elif data == "menu:chats":
-        text, kb = await _render_chats_reply(cfg)
-        await query.edit_message_text(text, reply_markup=kb)
+        text, kb, pm = await _render_chats_reply(cfg, page=0, force_refresh=True)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
+    elif data.startswith("chats:page:"):
+        try:
+            page = int(data.split(":", 2)[2])
+        except ValueError:
+            page = 0
+        text, kb, pm = await _render_chats_reply(cfg, page=page, force_refresh=False)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
+    elif data.startswith("chats:refresh:"):
+        try:
+            page = int(data.split(":", 2)[2])
+        except ValueError:
+            page = 0
+        text, kb, pm = await _render_chats_reply(cfg, page=page, force_refresh=True)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
     elif data == "menu:status":
-        text, kb = await _render_status(cfg)
-        await query.edit_message_text(text, reply_markup=kb)
+        text, kb, pm = await _render_status(cfg)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
     elif data == "menu:usage":
-        text, kb = await _render_usage(cfg)
-        await query.edit_message_text(text, reply_markup=kb)
+        text, kb, pm = await _render_usage(cfg)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
     elif data == "menu:update":
         text, kb = await _render_update(cfg)
         try:
@@ -1332,25 +1574,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="menu:update")]]),
             )
     elif data == "menu:volume":
-        text, kb = await _render_volume()
+        text, kb, pm = await _render_volume(cfg=cfg)
         try:
-            await query.edit_message_text(text, reply_markup=kb)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
         except Exception:
             pass
     elif data.startswith("vol:"):
         _, act, raw_val = data.split(":", 2)
         state = await control_volume(act, int(raw_val))
-        text, kb = await _render_volume(state)
+        text, kb, pm = await _render_volume(state, cfg=cfg)
         try:
-            await query.edit_message_text(text, reply_markup=kb)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
         except Exception:
             pass
     elif data == "noop":
         return
     elif data == "models:refresh":
-        text, kb = await _render_usage(cfg, force_refresh=True)
+        text, kb, pm = await _render_usage(cfg, force_refresh=True)
         try:
-            await query.edit_message_text(text, reply_markup=kb)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
         except BadRequest:
             pass
     elif data.startswith("model:"):
@@ -1361,9 +1603,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         if model_id:
             cfg["default_model"] = model_id
             save_config(cfg)
-        text, kb = await _render_usage(cfg, force_refresh=False)
+        text, kb, pm = await _render_usage(cfg, force_refresh=False)
         try:
-            await query.edit_message_text(text, reply_markup=kb)
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
         except BadRequest:
             pass
     elif data == "menu:screenshot":
@@ -1380,7 +1622,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except BadRequest:
             pass
     elif data == "menu:perms":
-        await query.edit_message_text("🔐 Bridge Permissions:", reply_markup=_perms_keyboard(cfg))
+        text, kb, pm = _render_perms(cfg)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+        except BadRequest:
+            pass
     elif data == "menu:new":
         cfg["active_conversation_id"] = None
         save_config(cfg)
@@ -1437,7 +1683,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         elif key in cfg["permissions"]:
             cfg["permissions"][key] = not cfg["permissions"][key]
             save_config(cfg)
-            await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
+            text, kb, pm = _render_perms(cfg)
+            try:
+                await query.edit_message_text(text, reply_markup=kb, parse_mode=pm)
+            except BadRequest:
+                pass
     elif data == "chat:clear":
         cfg["active_conversation_id"] = None
         save_config(cfg)
@@ -1484,28 +1734,28 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     # Instant native volume shortcuts (zero AI delay)
     if lower in {"volume", "vol", "voice", "check volume", "pc volume"}:
-        text_v, kb_v = await _render_volume()
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume()
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
     if re.fullmatch(r"(?:please\s+)?(?:increase|turn\s+up|raise|boost)\s+(?:the\s+)?(?:volume|voice|sound)|volume\s+up|louder", lower):
         state = await control_volume("up", 10)
-        text_v, kb_v = await _render_volume(state)
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
     if re.fullmatch(r"(?:please\s+)?(?:decrease|turn\s+down|lower|reduce)\s+(?:the\s+)?(?:volume|voice|sound)|volume\s+down|quieter", lower):
         state = await control_volume("down", 10)
-        text_v, kb_v = await _render_volume(state)
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
     if lower in {"mute", "mute volume", "mute voice", "mute pc", "mute audio"}:
         state = await control_volume("mute")
-        text_v, kb_v = await _render_volume(state)
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
     if lower in {"unmute", "unmute volume", "unmute voice", "unmute pc", "unmute audio"}:
         state = await control_volume("unmute")
-        text_v, kb_v = await _render_volume(state)
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
     vol_match = re.fullmatch(r"(?:set\s+)?(?:the\s+)?(?:volume|vol|voice)\s*(?:to\s*)?([+-]?\d{1,3})\s*%?", lower)
     if vol_match:
@@ -1516,8 +1766,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             state = await control_volume("down", int(raw_num[1:]))
         else:
             state = await control_volume("set", int(raw_num))
-        text_v, kb_v = await _render_volume(state)
-        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        text_v, kb_v, pm_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v, parse_mode=pm_v)
         return
 
     await _dispatch_to_antigravity(update, context, text, force_new=False)

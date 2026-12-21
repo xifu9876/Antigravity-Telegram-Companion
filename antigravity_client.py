@@ -436,13 +436,46 @@ class AntigravityClient:
             }
 
     async def list_conversations(
-        self, page_size: int = 15, include_archived: bool = False
+        self,
+        page_size: int = 15,
+        include_archived: bool = False,
+        page_token: str | None = None,
     ) -> list[dict[str, Any]]:
-        data = await self._call(
-            "ListConversations",
-            {"pageSize": page_size, "includeArchived": include_archived},
-        )
+        payload: dict[str, Any] = {
+            "pageSize": page_size,
+            "includeArchived": include_archived,
+        }
+        if page_token:
+            payload["pageToken"] = page_token
+        data = await self._call("ListConversations", payload)
         return data.get("conversations", [])
+
+    async def list_all_conversations(
+        self, max_items: int = 100, include_archived: bool = False
+    ) -> list[dict[str, Any]]:
+        """Fetch up to max_items conversations across pages (most recently modified first)."""
+        results: list[dict[str, Any]] = []
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        while len(results) < max_items:
+            batch_size = min(100, max_items - len(results))
+            payload: dict[str, Any] = {
+                "pageSize": batch_size,
+                "includeArchived": include_archived,
+            }
+            if page_token:
+                payload["pageToken"] = page_token
+            data = await self._call("ListConversations", payload)
+            batch = data.get("conversations") or []
+            if not batch:
+                break
+            results.extend(batch)
+            next_token = data.get("nextPageToken") or ""
+            if not next_token or next_token in seen_tokens:
+                break
+            seen_tokens.add(next_token)
+            page_token = next_token
+        return results[:max_items]
 
     async def get_conversation(self, conversation_id: str) -> dict[str, Any]:
         return await self._call(

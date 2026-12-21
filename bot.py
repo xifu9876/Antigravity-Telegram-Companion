@@ -49,6 +49,13 @@ from tg_format import (
     markdown_to_telegram_html,
     strip_send_file_directives,
 )
+from tg_rich import (
+    build_thinking_blocks,
+    format_activity_details_markdown,
+    send_rich_draft,
+    send_rich_message,
+    summarize_live_tools,
+)
 from updater import (
     apply_update,
     check_for_updates,
@@ -95,6 +102,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_model": "gemini-helium-medium",
     "auto_watch": True,
     "auto_update": True,
+    "rich_messages": True,
     "permissions": {
         "allow_shell": True,
         "allow_shutdown": True,
@@ -192,11 +200,18 @@ def chunk_text(text: str, limit: int = 3900) -> list[str]:
 
 
 async def send_long_message(
-    bot, chat_id: int, text: str
+    bot, chat_id: int, text: str, use_rich: bool | None = None
 ) -> None:
     cleaned = strip_send_file_directives(text)
     if not cleaned:
         return
+    if use_rich is None:
+        use_rich = bool(load_config().get("rich_messages", True))
+    if use_rich:
+        ok = await send_rich_message(BOT_TOKEN, chat_id, text)
+        if ok:
+            return
+        logger.warning("Rich message send failed, falling back to compact HTML")
     for part in chunk_markdown(cleaned):
         html_part = markdown_to_telegram_html(part)
         if not html_part:
@@ -249,11 +264,8 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔊 Volume", callback_data="menu:volume"),
             ],
             [
-                InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
                 InlineKeyboardButton("⚡ Power", callback_data="menu:power"),
-            ],
-            [
-                InlineKeyboardButton("🔄 Check Update", callback_data="menu:update"),
+                InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
             ],
         ]
     )
@@ -281,12 +293,57 @@ def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         "/screenshot — Capture PC screen silently\n"
         "/vol [0-100|up|down|mute] — Native PC volume\n"
         "/sh &lt;cmd&gt; — Run PowerShell command\n"
+        "/settings — Formatting, updates &amp; permissions\n"
         "/perms — Toggle permissions\n"
         "/update — Check &amp; install GitHub updates\n"
         "/lock /sleep /restart /shutdown — PC power"
         "</blockquote>"
     )
     return text, _main_menu_keyboard()
+
+
+def _render_settings(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    rich_on = cfg.get("rich_messages", True)
+    watch_on = cfg.get("auto_watch", True)
+    upd_on = cfg.get("auto_update", True)
+    ver = get_current_version()
+
+    mode_str = "Rich Messages + Live Thinking" if rich_on else "Compact HTML"
+    text = (
+        "⚙️ <b>Settings</b>\n\n"
+        f"Formatting: <code>{mode_str}</code>\n"
+        f"Auto-Watch: <code>{'ON' if watch_on else 'OFF'}</code>\n"
+        f"Auto-Update: <code>{'ON' if upd_on else 'OFF'}</code>\n"
+        f"Version: <code>{html.escape(ver['short_sha'])}</code>"
+    )
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✨ Rich Formatting: {'✅ ON' if rich_on else '❌ OFF'}",
+                    callback_data="perm:rich_messages",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"👁 Auto-Watch: {'✅ ON' if watch_on else '❌ OFF'}",
+                    callback_data="perm:auto_watch",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🔄 Auto-Update: {'✅ ON' if upd_on else '❌ OFF'}",
+                    callback_data="perm:auto_update",
+                )
+            ],
+            [
+                InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
+                InlineKeyboardButton("⬆️ Updates", callback_data="menu:update"),
+            ],
+            [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+        ]
+    )
+    return text, kb
 
 
 def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
@@ -296,17 +353,13 @@ def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
         state = "✅ ON" if perms.get(key) else "❌ OFF"
         return f"{name}: {state}"
 
-    auto_state = "✅ ON" if cfg.get("auto_watch", True) else "❌ OFF"
-    auto_upd_state = "✅ ON" if cfg.get("auto_update", True) else "❌ OFF"
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(label("Shell (/sh)", "allow_shell"), callback_data="perm:allow_shell")],
             [InlineKeyboardButton(label("Power (/shutdown)", "allow_shutdown"), callback_data="perm:allow_shutdown")],
             [InlineKeyboardButton(label("Files (/get & upload)", "allow_files"), callback_data="perm:allow_files")],
             [InlineKeyboardButton(label("Screenshot", "allow_screenshot"), callback_data="perm:allow_screenshot")],
-            [InlineKeyboardButton(f"Auto-Watch Chats: {auto_state}", callback_data="perm:auto_watch")],
-            [InlineKeyboardButton(f"Auto-Update on Boot: {auto_upd_state}", callback_data="perm:auto_update")],
-            [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
+            [InlineKeyboardButton("⬅️ Settings", callback_data="menu:settings")],
         ]
     )
 
@@ -332,14 +385,32 @@ async def watch_conversation(
     baseline_response: str | None = None,
     wait_for_new_turn: bool = False,
 ) -> None:
-    """Poll a conversation until IDLE, editing a live progress message and sending output."""
-    progress_msg = await bot.send_message(
-        chat_id=chat_id,
-        text=f"⏳ Watching {title_hint or conversation_id[:8]}...",
-    )
+    """Poll a conversation until IDLE, streaming native thinking drafts or editing progress."""
+    cfg_start = load_config()
+    use_rich = bool(cfg_start.get("rich_messages", True))
+    draft_id = max(1, int(asyncio.get_running_loop().time() * 1000) & 0x7FFFFFFF)
+    draft_ok = False
+    progress_msg = None
+
+    if use_rich:
+        draft_ok = await send_rich_draft(
+            BOT_TOKEN,
+            chat_id,
+            draft_id,
+            build_thinking_blocks("Thinking through your request..."),
+            can_stop=True,
+        )
+    if not draft_ok:
+        progress_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=f"⏳ Watching {title_hint or conversation_id[:8]}...",
+        )
+
     last_status_text = ""
+    last_draft_sig = ""
     initial_state = AntigravityClient.read_transcript_state(conversation_id)
-    seen_tools = len(initial_state["tool_calls"])
+    initial_tool_count = len(initial_state["tool_calls"])
+    seen_tools = initial_tool_count
     prev_response = baseline_response if baseline_response is not None else initial_state["last_response"]
     base_steps = baseline_steps if baseline_steps is not None else initial_state["steps"]
     saw_activity = not wait_for_new_turn
@@ -376,17 +447,34 @@ async def watch_conversation(
             if not is_idle or cur_steps > base_steps:
                 saw_activity = True
 
-            if not is_idle and len(tools) > seen_tools:
-                recent = tools[-5:]
-                tool_lines = "\n".join(f"• {t['name']}" for t in recent)
-                status_text = f"⚙️ {title}\nSteps/tools ({len(tools)}):\n{tool_lines}"
-                seen_tools = len(tools)
-                if status_text != last_status_text:
-                    try:
-                        await progress_msg.edit_text(status_text[:4000])
-                        last_status_text = status_text
-                    except Exception:
-                        pass
+            if not is_idle:
+                turn_tools = tools[initial_tool_count:]
+                if draft_ok:
+                    think_line, body = summarize_live_tools(turn_tools)
+                    sig = f"{think_line}|{body}"
+                    if sig != last_draft_sig or step % 6 == 0:
+                        ok = await send_rich_draft(
+                            BOT_TOKEN,
+                            chat_id,
+                            draft_id,
+                            build_thinking_blocks(think_line, heading=title if turn_tools else None, body=body or None),
+                            can_stop=True,
+                        )
+                        if ok:
+                            last_draft_sig = sig
+                        else:
+                            draft_ok = False
+                elif progress_msg is not None and len(tools) > seen_tools:
+                    recent = tools[-5:]
+                    tool_lines = "\n".join(f"• {t['name']}" for t in recent)
+                    status_text = f"⚙️ {title}\nSteps/tools ({len(tools)}):\n{tool_lines}"
+                    seen_tools = len(tools)
+                    if status_text != last_status_text:
+                        try:
+                            await progress_msg.edit_text(status_text[:4000])
+                            last_status_text = status_text
+                        except Exception:
+                            pass
 
             # When continuing in-place, give Antigravity a brief window to flip from IDLE -> RUNNING
             if is_idle and wait_for_new_turn and not saw_activity and step < 12:
@@ -394,12 +482,17 @@ async def watch_conversation(
 
             if is_idle:
                 final_text = tstate["last_response"]
+                turn_tools = tools[initial_tool_count:]
                 if final_text and (final_text != prev_response or (saw_activity and cur_steps > base_steps)):
-                    try:
-                        await progress_msg.edit_text(f"✅ {title} — Done")
-                    except Exception:
-                        pass
-                    await send_long_message(bot, chat_id, final_text)
+                    if progress_msg is not None:
+                        try:
+                            await progress_msg.edit_text(f"✅ {title} — Done")
+                        except Exception:
+                            pass
+                    out_text = final_text
+                    if use_rich and turn_tools:
+                        out_text += format_activity_details_markdown(turn_tools)
+                    await send_long_message(bot, chat_id, out_text, use_rich=use_rich)
 
                     # Auto-send any [SEND_FILE: path] directives
                     cfg = load_config()
@@ -413,16 +506,20 @@ async def watch_conversation(
                                     text=f"⚠️ Failed to send file `{match.strip()}`: {f_exc}",
                                 )
                 else:
-                    try:
-                        await progress_msg.edit_text(f"✅ {title} is idle.")
-                    except Exception:
-                        pass
+                    if progress_msg is not None:
+                        try:
+                            await progress_msg.edit_text(f"✅ {title} is idle.")
+                        except Exception:
+                            pass
+                    elif use_rich:
+                        await send_rich_message(BOT_TOKEN, chat_id, f"✅ **{title}** is idle.")
                 return
     except asyncio.CancelledError:
-        try:
-            await progress_msg.edit_text(f"🛑 Stopped watching {conversation_id[:8]}.")
-        except Exception:
-            pass
+        if progress_msg is not None:
+            try:
+                await progress_msg.edit_text(f"🛑 Stopped watching {conversation_id[:8]}.")
+            except Exception:
+                pass
         raise
     finally:
         watch_tasks.pop(conversation_id, None)
@@ -947,6 +1044,14 @@ async def _render_update(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
     return "\n".join(lines), InlineKeyboardMarkup(rows)
 
 
+async def cmd_settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb = _render_settings(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
 async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
@@ -986,11 +1091,18 @@ async def _dispatch_to_antigravity(
                         pass
                 return
 
-    tg_style_note = (
-        "Formatting: The user is reading this in Telegram. Keep your reply clean, "
-        "concise, and minimal (short paragraphs, simple bullet points, no markdown "
-        "tables or file:// links; use bold or `code` sparingly)."
-    )
+    if cfg.get("rich_messages", True):
+        tg_style_note = (
+            "Formatting: The user is reading this in Telegram with Rich Messages enabled. "
+            "Use clean Markdown freely (headings, aligned tables, checklists, code blocks, "
+            "math, and concise paragraphs), and avoid raw file:// links."
+        )
+    else:
+        tg_style_note = (
+            "Formatting: The user is reading this in Telegram (compact mode). Keep your reply "
+            "clean, concise, and minimal (short paragraphs, simple bullet points, no markdown "
+            "tables or file:// links; use bold or `code` sparingly)."
+        )
 
     # Fast in-place continuation via SendUserCascadeMessage (no new chat created!)
     if active_id:
@@ -1238,6 +1350,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         img = await take_screenshot(SCREENSHOT_PATH)
         with img.open("rb") as fh:
             await context.bot.send_photo(chat_id=query.message.chat_id, photo=fh)
+    elif data == "menu:settings":
+        text, kb = _render_settings(cfg)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except BadRequest:
+            pass
     elif data == "menu:perms":
         await query.edit_message_text("🔐 Bridge Permissions:", reply_markup=_perms_keyboard(cfg))
     elif data == "menu:new":
@@ -1285,18 +1403,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"⚠️ Confirm PC {action.upper()}?", reply_markup=kb)
     elif data.startswith("perm:"):
         key = data.split(":", 1)[1]
-        if key == "auto_watch":
-            cfg["auto_watch"] = not cfg.get("auto_watch", True)
+        if key in {"auto_watch", "auto_update", "rich_messages"}:
+            cfg[key] = not cfg.get(key, True)
             save_config(cfg)
-            await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
-        elif key == "auto_update":
-            cfg["auto_update"] = not cfg.get("auto_update", True)
-            save_config(cfg)
-            text, kb = await _render_update(cfg)
+            text, kb = _render_settings(cfg)
             try:
                 await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
             except BadRequest:
-                await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
+                pass
         elif key in cfg["permissions"]:
             cfg["permissions"][key] = not cfg["permissions"][key]
             save_config(cfg)
@@ -1497,6 +1611,7 @@ async def post_init(application: Application) -> None:
                 BotCommand("screenshot", "Capture PC screen"),
                 BotCommand("get", "Send a file or zipped folder from PC"),
                 BotCommand("sh", "Run a PowerShell command"),
+                BotCommand("settings", "Formatting, updates & permissions"),
                 BotCommand("perms", "Toggle bridge permissions"),
                 BotCommand("update", "Check & install GitHub updates"),
                 BotCommand("lock", "Lock PC"),
@@ -1569,6 +1684,7 @@ def main() -> None:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("vol", cmd_volume))
     app.add_handler(CommandHandler("volume", cmd_volume))
+    app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("perms", cmd_perms))
     app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CommandHandler("screenshot", cmd_screenshot))

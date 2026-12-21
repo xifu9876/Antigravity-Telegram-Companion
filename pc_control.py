@@ -10,6 +10,8 @@ import tempfile
 from pathlib import Path
 
 from PIL import ImageGrab
+import comtypes
+from pycaw.pycaw import AudioUtilities
 
 TELEGRAM_MAX_FILE_BYTES = 49 * 1024 * 1024  # 49 MB safe margin under 50 MB Bot API limit
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -101,6 +103,56 @@ async def power_action(action: str) -> str:
         await run_shell("rundll32.exe powrprof.dll,SetSuspendState 0,1,0", timeout=10)
         return "PC entering sleep mode."
     raise ValueError(f"Unknown power action: {action}")
+
+
+def _volume_sync(action: str, value: int | None = None) -> tuple[int, bool]:
+    """Read or update Windows master speaker volume in-process."""
+    comtypes.CoInitialize()
+    try:
+        ep = AudioUtilities.GetSpeakers().EndpointVolume
+        current = round(ep.GetMasterVolumeLevelScalar() * 100)
+        muted = bool(ep.GetMute())
+        act = action.lower().strip()
+        if act == "get":
+            return current, muted
+        if act == "mute":
+            ep.SetMute(1, None)
+            return current, True
+        if act == "unmute":
+            ep.SetMute(0, None)
+            return current, False
+        if act == "toggle":
+            new_mute = not muted
+            ep.SetMute(1 if new_mute else 0, None)
+            return current, new_mute
+        if act == "up":
+            target = min(100, current + (10 if value is None else value))
+        elif act == "down":
+            target = max(0, current - (10 if value is None else value))
+        elif act == "set":
+            if value is None:
+                raise ValueError("Volume value required")
+            target = max(0, min(100, value))
+        else:
+            raise ValueError(f"Unknown volume action: {action}")
+
+        ep.SetMasterVolumeLevelScalar(target / 100.0, None)
+        if target > 0 and muted:
+            ep.SetMute(0, None)
+            muted = False
+        return round(ep.GetMasterVolumeLevelScalar() * 100), bool(ep.GetMute())
+    finally:
+        comtypes.CoUninitialize()
+
+
+async def get_volume_state() -> tuple[int, bool]:
+    """Return current (volume_percent, is_muted)."""
+    return await asyncio.to_thread(_volume_sync, "get")
+
+
+async def control_volume(action: str, value: int | None = None) -> tuple[int, bool]:
+    """Adjust or mute PC speaker volume and return updated (volume_percent, is_muted)."""
+    return await asyncio.to_thread(_volume_sync, action, value)
 
 
 def prepare_file_for_send(raw_path: str) -> tuple[Path, bool]:

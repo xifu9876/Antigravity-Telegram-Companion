@@ -35,7 +35,9 @@ from telegram.request import HTTPXRequest
 
 from antigravity_client import AntigravityClient
 from pc_control import (
+    control_volume,
     get_pc_status,
+    get_volume_state,
     power_action,
     prepare_file_for_send,
     run_shell,
@@ -206,9 +208,10 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📸 Screenshot", callback_data="menu:screenshot"),
-                InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
+                InlineKeyboardButton("🔊 Volume", callback_data="menu:volume"),
             ],
             [
+                InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
                 InlineKeyboardButton("⚡ Power", callback_data="menu:power"),
             ],
         ]
@@ -235,6 +238,7 @@ def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         "/status — PC, RAM &amp; open apps status\n"
         "/get &lt;path&gt; — Send file or folder (.zip)\n"
         "/screenshot — Capture PC screen silently\n"
+        "/vol [0-100|up|down|mute] — Native PC volume\n"
         "/sh &lt;cmd&gt; — Run PowerShell command\n"
         "/perms — Toggle permissions\n"
         "/lock /sleep /restart /shutdown — PC power"
@@ -581,6 +585,79 @@ async def _render_usage(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
     return text, kb
 
 
+async def _render_volume(state: tuple[int, bool] | None = None) -> tuple[str, InlineKeyboardMarkup]:
+    level, muted = state if state is not None else await get_volume_state()
+    filled = round(level / 10)
+    bar = "█" * filled + "░" * (10 - filled)
+    icon = "🔇" if muted or level == 0 else ("🔉" if level < 50 else "🔊")
+    status = "Muted" if muted else "Active"
+    text = (
+        f"{icon} PC Volume Control\n\n"
+        f"Level: {bar} {level}% ({status})"
+    )
+    mute_label = "🔊 Unmute" if muted else "🔇 Mute"
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔉 -10%", callback_data="vol:down:10"),
+                InlineKeyboardButton("🔉 -5%", callback_data="vol:down:5"),
+                InlineKeyboardButton("🔊 +5%", callback_data="vol:up:5"),
+                InlineKeyboardButton("🔊 +10%", callback_data="vol:up:10"),
+            ],
+            [
+                InlineKeyboardButton("10%", callback_data="vol:set:10"),
+                InlineKeyboardButton("25%", callback_data="vol:set:25"),
+                InlineKeyboardButton("50%", callback_data="vol:set:50"),
+                InlineKeyboardButton("75%", callback_data="vol:set:75"),
+                InlineKeyboardButton("100%", callback_data="vol:set:100"),
+            ],
+            [
+                InlineKeyboardButton(mute_label, callback_data="vol:toggle:0"),
+                InlineKeyboardButton("🔄 Refresh", callback_data="menu:volume"),
+                InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
+            ],
+        ]
+    )
+    return text, kb
+
+
+async def cmd_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    args = [a.strip().lower().rstrip("%") for a in context.args if a.strip()]
+    if not args:
+        text, kb = await _render_volume()
+        await update.effective_message.reply_text(text, reply_markup=kb)
+        return
+    arg = args[0]
+    try:
+        if arg in {"up", "increase", "+"}:
+            state = await control_volume("up", 10)
+        elif arg in {"down", "decrease", "-"}:
+            state = await control_volume("down", 10)
+        elif arg in {"mute", "off"}:
+            state = await control_volume("mute")
+        elif arg in {"unmute", "on"}:
+            state = await control_volume("unmute")
+        elif arg == "toggle":
+            state = await control_volume("toggle")
+        elif arg.startswith("+") and arg[1:].isdigit():
+            state = await control_volume("up", int(arg[1:]))
+        elif arg.startswith("-") and arg[1:].isdigit():
+            state = await control_volume("down", int(arg[1:]))
+        elif arg.isdigit():
+            state = await control_volume("set", int(arg))
+        else:
+            await update.effective_message.reply_text(
+                "Usage: /vol [0-100 | +10 | -10 | up | down | mute | unmute]"
+            )
+            return
+        text, kb = await _render_volume(state)
+        await update.effective_message.reply_text(text, reply_markup=kb)
+    except Exception as exc:
+        await update.effective_message.reply_text(f"❌ Volume error: {exc}")
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
@@ -901,6 +978,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif data == "menu:usage":
         text, kb = await _render_usage(cfg)
         await query.edit_message_text(text, reply_markup=kb)
+    elif data == "menu:volume":
+        text, kb = await _render_volume()
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            pass
+    elif data.startswith("vol:"):
+        _, act, raw_val = data.split(":", 2)
+        state = await control_volume(act, int(raw_val))
+        text, kb = await _render_volume(state)
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            pass
     elif data.startswith("model:"):
         choice = data.split(":", 1)[1]
         valid_ids = {v[1] for v in EFFORT_MODELS.values()} | {"flash", "pro", "flash_lite"}
@@ -1013,6 +1104,44 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await cmd_screenshot(update, context)
         return
 
+    # Instant native volume shortcuts (zero AI delay)
+    if lower in {"volume", "vol", "voice", "check volume", "pc volume"}:
+        text_v, kb_v = await _render_volume()
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+    if re.fullmatch(r"(?:please\s+)?(?:increase|turn\s+up|raise|boost)\s+(?:the\s+)?(?:volume|voice|sound)|volume\s+up|louder", lower):
+        state = await control_volume("up", 10)
+        text_v, kb_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+    if re.fullmatch(r"(?:please\s+)?(?:decrease|turn\s+down|lower|reduce)\s+(?:the\s+)?(?:volume|voice|sound)|volume\s+down|quieter", lower):
+        state = await control_volume("down", 10)
+        text_v, kb_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+    if lower in {"mute", "mute volume", "mute voice", "mute pc", "mute audio"}:
+        state = await control_volume("mute")
+        text_v, kb_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+    if lower in {"unmute", "unmute volume", "unmute voice", "unmute pc", "unmute audio"}:
+        state = await control_volume("unmute")
+        text_v, kb_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+    vol_match = re.fullmatch(r"(?:set\s+)?(?:the\s+)?(?:volume|vol|voice)\s*(?:to\s*)?([+-]?\d{1,3})\s*%?", lower)
+    if vol_match:
+        raw_num = vol_match.group(1)
+        if raw_num.startswith("+"):
+            state = await control_volume("up", int(raw_num[1:]))
+        elif raw_num.startswith("-"):
+            state = await control_volume("down", int(raw_num[1:]))
+        else:
+            state = await control_volume("set", int(raw_num))
+        text_v, kb_v = await _render_volume(state)
+        await update.effective_message.reply_text(text_v, reply_markup=kb_v)
+        return
+
     await _dispatch_to_antigravity(update, context, text, force_new=False)
 
 
@@ -1110,6 +1239,7 @@ async def post_init(application: Application) -> None:
                 BotCommand("model", "Switch model (flash/pro/flash_lite)"),
                 BotCommand("usage", "Show local token usage & model"),
                 BotCommand("status", "PC, RAM & open apps status"),
+                BotCommand("vol", "Native PC volume control"),
                 BotCommand("screenshot", "Capture PC screen"),
                 BotCommand("get", "Send a file or zipped folder from PC"),
                 BotCommand("sh", "Run a PowerShell command"),
@@ -1172,6 +1302,8 @@ def main() -> None:
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("usage", cmd_usage))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("vol", cmd_volume))
+    app.add_handler(CommandHandler("volume", cmd_volume))
     app.add_handler(CommandHandler("perms", cmd_perms))
     app.add_handler(CommandHandler("screenshot", cmd_screenshot))
     app.add_handler(CommandHandler("get", cmd_get_file))

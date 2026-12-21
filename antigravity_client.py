@@ -20,6 +20,8 @@ APP_DATA_DIR = Path(
 )
 DAEMON_DIR = APP_DATA_DIR / "daemon"
 BRAIN_DIR = APP_DATA_DIR / "brain"
+MODEL_CACHE_PATH = Path(__file__).resolve().parent / "models_cache.json"
+MODEL_CACHE_TTL_SECONDS = 600.0  # 10 minutes
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -100,6 +102,8 @@ class AntigravityClient:
         self._launch_lock = asyncio.Lock()
         self._last_launch_attempt: float = 0.0
         self._client: httpx.AsyncClient | None = None
+        self._models_cache: dict[str, Any] | None = None
+        self._models_cache_at: float = 0.0
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -216,26 +220,220 @@ class AntigravityClient:
             "Make sure the Antigravity app is open on your PC."
         )
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        ep = self._endpoint or await self.discover()
+    async def _call_service(
+        self, service: str, method: str, payload: dict[str, Any], auto_launch: bool = True
+    ) -> dict[str, Any]:
+        ep = self._endpoint or await self.discover(auto_launch=auto_launch)
         client = self._get_client()
-        url = f"http://{ep.address}/product.v1.ConversationService/{method}"
+        url = f"http://{ep.address}/{service}/{method}"
         try:
             resp = await client.post(url, headers=self._headers(ep), json=payload)
         except httpx.RequestError:
             self._endpoint = None
-            ep = await self.discover(force=True)
-            url = f"http://{ep.address}/product.v1.ConversationService/{method}"
+            ep = await self.discover(force=True, auto_launch=auto_launch)
+            url = f"http://{ep.address}/{service}/{method}"
             resp = await client.post(url, headers=self._headers(ep), json=payload)
 
         if resp.status_code in (401, 403):
             self._endpoint = None
-            ep = await self.discover(force=True)
-            url = f"http://{ep.address}/product.v1.ConversationService/{method}"
+            ep = await self.discover(force=True, auto_launch=auto_launch)
+            url = f"http://{ep.address}/{service}/{method}"
             resp = await client.post(url, headers=self._headers(ep), json=payload)
 
         resp.raise_for_status()
         return resp.json()
+
+    async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await self._call_service("product.v1.ConversationService", method, payload)
+
+    @staticmethod
+    def _load_models_disk_cache() -> dict[str, Any] | None:
+        if not MODEL_CACHE_PATH.exists():
+            return None
+        try:
+            data = json.loads(MODEL_CACHE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("models"), list):
+                return data
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _save_models_disk_cache(catalog: dict[str, Any]) -> None:
+        try:
+            MODEL_CACHE_PATH.write_text(
+                json.dumps(catalog, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _parse_model_catalog(raw: dict[str, Any]) -> dict[str, Any]:
+        models: list[dict[str, Any]] = []
+        by_enum: dict[str, dict[str, Any]] = {}
+        by_label: dict[str, dict[str, Any]] = {}
+
+        for cfg in raw.get("clientModelConfigs") or []:
+            model_id = str(cfg.get("modelId") or "").strip()
+            label = str(cfg.get("label") or model_id).strip()
+            enum_id = str((cfg.get("modelOrAlias") or {}).get("model") or "").strip()
+            if not model_id:
+                continue
+            quota = cfg.get("quotaInfo") or {}
+            entry = {
+                "id": model_id,
+                "label": label,
+                "enum": enum_id,
+                "tag": cfg.get("tagTitle"),
+                "description": cfg.get("tagDescription"),
+                "disabled": bool(cfg.get("disabled")),
+                "supports_images": bool(cfg.get("supportsImages")),
+                "quota_remaining": quota.get("remainingFraction"),
+                "quota_reset": quota.get("resetTime"),
+            }
+            models.append(entry)
+            if enum_id:
+                by_enum[enum_id] = entry
+            if label:
+                by_label[label] = entry
+
+        # Match groupedModels families to their concrete modelId entries
+        families: list[dict[str, Any]] = []
+        grouped = raw.get("groupedModels") or {}
+        used_ids: set[str] = set()
+        for family_key, fmeta in grouped.items():
+            display_name = str(fmeta.get("displayName") or family_key).strip()
+            levels: list[dict[str, Any]] = []
+            for lvl in fmeta.get("supportedThinkingLevels") or []:
+                suffix = str(lvl.get("thinkingSuffix") or "").strip()
+                lvl_name = str(lvl.get("thinkingDisplayName") or suffix.title()).strip()
+                candidate_id = f"{family_key}-{suffix}" if suffix else family_key
+                match = next((m for m in models if m["id"] == candidate_id), None)
+                if not match:
+                    # Fallback match by label prefix + suffix
+                    match = next(
+                        (
+                            m
+                            for m in models
+                            if m["label"].lower().startswith(display_name.lower())
+                            and f"({suffix.lower()})" in m["label"].lower()
+                        ),
+                        None,
+                    )
+                if match:
+                    used_ids.add(match["id"])
+                    levels.append(
+                        {
+                            "suffix": suffix,
+                            "display_name": lvl_name,
+                            **match,
+                        }
+                    )
+            if levels:
+                families.append(
+                    {
+                        "key": family_key,
+                        "display_name": display_name,
+                        "tag": next((l["tag"] for l in levels if l.get("tag")), None),
+                        "disabled": all(l["disabled"] for l in levels),
+                        "quota_remaining": next(
+                            (l["quota_remaining"] for l in levels if l.get("quota_remaining") is not None),
+                            None,
+                        ),
+                        "quota_reset": next(
+                            (l["quota_reset"] for l in levels if l.get("quota_reset")),
+                            None,
+                        ),
+                        "levels": levels,
+                    }
+                )
+
+        # Put any "New" families first so newly added Antigravity models stay on top
+        families.sort(key=lambda f: (f["disabled"], 0 if f.get("tag") == "New" else 1))
+
+        # Any ungrouped, non-disabled standalone models
+        extras = [m for m in models if m["id"] not in used_ids]
+
+        default_enum = (
+            (raw.get("defaultOverrideModelConfig") or {})
+            .get("modelOrAlias", {})
+            .get("model")
+        )
+        default_entry = by_enum.get(str(default_enum or ""))
+        default_model_id = default_entry["id"] if default_entry else None
+        if not default_model_id:
+            first_enabled = next((m for m in models if not m["disabled"]), None)
+            default_model_id = first_enabled["id"] if first_enabled else "gemini-4-hydrogen-medium"
+
+        return {
+            "models": models,
+            "families": families,
+            "extras": extras,
+            "default_model_id": default_model_id,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "source": "live",
+        }
+
+    async def get_available_models(
+        self, force: bool = False, max_age: float = MODEL_CACHE_TTL_SECONDS
+    ) -> dict[str, Any]:
+        """Fetch live models & quotas from Antigravity LS with memory + disk caching."""
+        now = time.monotonic()
+        if not force and self._models_cache is not None and (now - self._models_cache_at) < max_age:
+            return self._models_cache
+
+        if not force and self._models_cache is None:
+            disk = self._load_models_disk_cache()
+            if disk is not None:
+                self._models_cache = disk
+                # Check if disk cache is still fresh
+                fetched_at = disk.get("fetched_at")
+                if fetched_at:
+                    try:
+                        age = (
+                            datetime.now(timezone.utc)
+                            - datetime.fromisoformat(str(fetched_at))
+                        ).total_seconds()
+                        if 0 <= age < max_age:
+                            self._models_cache_at = now - age
+                            return disk
+                    except Exception:
+                        pass
+
+        try:
+            raw = await self._call_service(
+                "exa.language_server_pb.LanguageServerService",
+                "GetCascadeModelConfigData",
+                {},
+                auto_launch=False,
+            )
+            catalog = self._parse_model_catalog(raw)
+            self._models_cache = catalog
+            self._models_cache_at = now
+            self._save_models_disk_cache(catalog)
+            return catalog
+        except Exception:
+            if self._models_cache is not None:
+                fallback = dict(self._models_cache)
+                fallback["source"] = "cache"
+                return fallback
+            disk = self._load_models_disk_cache()
+            if disk is not None:
+                self._models_cache = disk
+                disk_copy = dict(disk)
+                disk_copy["source"] = "cache"
+                return disk_copy
+            return {
+                "models": [
+                    {"id": "gemini-helium-medium", "label": "Gemini Helium (Medium)", "disabled": False, "tag": "New"},
+                    {"id": "gemini-4-hydrogen-medium", "label": "Gemini Hydrogen (Medium)", "disabled": False, "tag": None},
+                ],
+                "families": [],
+                "extras": [],
+                "default_model_id": "gemini-helium-medium",
+                "fetched_at": None,
+                "source": "fallback",
+            }
 
     async def list_conversations(
         self, page_size: int = 15, include_archived: bool = False
@@ -283,6 +481,53 @@ class AntigravityClient:
         return await self._call(
             "DeleteConversation", {"conversationId": conversation_id}
         )
+
+    async def resolve_model_enum(self, model_id_or_alias: str | None) -> str | None:
+        """Resolve a modelId (e.g. 'gemini-helium-medium') to its MODEL_PLACEHOLDER_* enum."""
+        if not model_id_or_alias:
+            return None
+        target = str(model_id_or_alias).strip()
+        if target.startswith("MODEL_"):
+            return target
+        catalog = await self.get_available_models(force=False)
+        for m in catalog.get("models") or []:
+            if m.get("id") == target and m.get("enum"):
+                return str(m["enum"])
+        return None
+
+    async def send_message(
+        self,
+        conversation_id: str,
+        prompt_text: str,
+        model: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a follow-up message directly into an existing conversation (in-place)."""
+        payload: dict[str, Any] = {
+            "cascadeId": conversation_id,
+            "items": [{"text": prompt_text}],
+        }
+        model_enum = await self.resolve_model_enum(model)
+        if model_enum:
+            payload["cascadeConfig"] = {
+                "plannerConfig": {
+                    "requestedModel": {"model": model_enum}
+                }
+            }
+        return await self._call_service(
+            "exa.language_server_pb.LanguageServerService",
+            "SendUserCascadeMessage",
+            payload,
+        )
+
+    async def get_trajectory_status(self, conversation_id: str) -> tuple[str | None, int]:
+        """Return (CASCADE_RUN_STATUS_*, num_total_steps) from GetCascadeTrajectory."""
+        data = await self._call_service(
+            "exa.language_server_pb.LanguageServerService",
+            "GetCascadeTrajectory",
+            {"cascadeId": conversation_id},
+            auto_launch=False,
+        )
+        return data.get("status"), int(data.get("numTotalSteps") or 0)
 
     @staticmethod
     def transcript_paths(conversation_id: str) -> tuple[Path, Path]:

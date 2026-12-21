@@ -49,6 +49,13 @@ from tg_format import (
     markdown_to_telegram_html,
     strip_send_file_directives,
 )
+from updater import (
+    apply_update,
+    check_for_updates,
+    consume_update_notice,
+    get_current_version,
+    restart_bot_process,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
@@ -85,8 +92,9 @@ ALLOWED_USER_ID = int(os.environ["ALLOWED_USER_ID"])
 DEFAULT_CONFIG: dict[str, Any] = {
     "active_conversation_id": None,
     "project_id": None,
-    "default_model": "gemini-4-hydrogen-medium",
+    "default_model": "gemini-helium-medium",
     "auto_watch": True,
+    "auto_update": True,
     "permissions": {
         "allow_shell": True,
         "allow_shutdown": True,
@@ -95,12 +103,42 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-EFFORT_MODELS: dict[str, tuple[str, str]] = {
-    "low": ("Low", "gemini-4-hydrogen-low"),
-    "medium": ("Medium", "gemini-4-hydrogen-medium"),
-    "high": ("High", "gemini-4-hydrogen-high"),
-    "extra_high": ("Extra High", "gemini-4-hydrogen-tiered-high"),
+TIER_ALIASES: tuple[str, ...] = ("flash_lite", "flash", "pro")
+LEVEL_SHORT_LABELS: dict[str, str] = {
+    "low": "Low",
+    "medium": "Med",
+    "high": "High",
+    "xhigh": "XHigh",
+    "extra_high": "XHigh",
 }
+
+
+def _resolve_model_choice(choice: str, current_model: str, catalog: dict[str, Any]) -> str | None:
+    """Resolve user input (effort, tier alias, or full model ID) against the live catalog."""
+    raw = choice.strip().lower()
+    if raw == "extra_high":
+        raw = "xhigh"
+
+    models = catalog.get("models") or []
+    enabled_ids = {m["id"] for m in models if not m.get("disabled")}
+    if raw in enabled_ids or raw in TIER_ALIASES:
+        return raw
+
+    # Effort shorthand applies to the current model's family (or first enabled family)
+    families = [f for f in (catalog.get("families") or []) if not f.get("disabled")]
+    if raw in {"low", "medium", "high", "xhigh"} and families:
+        target_family = next(
+            (f for f in families if any(l["id"] == current_model for l in f.get("levels") or [])),
+            families[0],
+        )
+        for lvl in target_family.get("levels") or []:
+            if lvl.get("suffix") == raw and not lvl.get("disabled"):
+                return lvl["id"]
+
+    # Allow explicit family/custom IDs as a fallback
+    if raw.startswith(("gemini-", "claude-")) and not raw.endswith("-disabled"):
+        return raw
+    return None
 
 
 def load_config() -> dict[str, Any]:
@@ -214,6 +252,9 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🔐 Permissions", callback_data="menu:perms"),
                 InlineKeyboardButton("⚡ Power", callback_data="menu:power"),
             ],
+            [
+                InlineKeyboardButton("🔄 Check Update", callback_data="menu:update"),
+            ],
         ]
     )
 
@@ -241,6 +282,7 @@ def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         "/vol [0-100|up|down|mute] — Native PC volume\n"
         "/sh &lt;cmd&gt; — Run PowerShell command\n"
         "/perms — Toggle permissions\n"
+        "/update — Check &amp; install GitHub updates\n"
         "/lock /sleep /restart /shutdown — PC power"
         "</blockquote>"
     )
@@ -255,6 +297,7 @@ def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
         return f"{name}: {state}"
 
     auto_state = "✅ ON" if cfg.get("auto_watch", True) else "❌ OFF"
+    auto_upd_state = "✅ ON" if cfg.get("auto_update", True) else "❌ OFF"
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton(label("Shell (/sh)", "allow_shell"), callback_data="perm:allow_shell")],
@@ -262,6 +305,7 @@ def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(label("Files (/get & upload)", "allow_files"), callback_data="perm:allow_files")],
             [InlineKeyboardButton(label("Screenshot", "allow_screenshot"), callback_data="perm:allow_screenshot")],
             [InlineKeyboardButton(f"Auto-Watch Chats: {auto_state}", callback_data="perm:auto_watch")],
+            [InlineKeyboardButton(f"Auto-Update on Boot: {auto_upd_state}", callback_data="perm:auto_update")],
             [InlineKeyboardButton("⬅️ Back", callback_data="menu:home")],
         ]
     )
@@ -280,7 +324,13 @@ def _format_conv_label(conv: dict[str, Any], active_id: str | None) -> str:
 
 
 async def watch_conversation(
-    bot, chat_id: int, conversation_id: str, title_hint: str = ""
+    bot,
+    chat_id: int,
+    conversation_id: str,
+    title_hint: str = "",
+    baseline_steps: int | None = None,
+    baseline_response: str | None = None,
+    wait_for_new_turn: bool = False,
 ) -> None:
     """Poll a conversation until IDLE, editing a live progress message and sending output."""
     progress_msg = await bot.send_message(
@@ -288,36 +338,48 @@ async def watch_conversation(
         text=f"⏳ Watching {title_hint or conversation_id[:8]}...",
     )
     last_status_text = ""
-    seen_tools = 0
     initial_state = AntigravityClient.read_transcript_state(conversation_id)
     seen_tools = len(initial_state["tool_calls"])
-    prev_response = initial_state["last_response"]
+    prev_response = baseline_response if baseline_response is not None else initial_state["last_response"]
+    base_steps = baseline_steps if baseline_steps is not None else initial_state["steps"]
+    saw_activity = not wait_for_new_turn
 
     try:
         for step in range(540):  # up to ~17 minutes (1s fast poll initially, then 2s)
-            await asyncio.sleep(1.0 if step < 20 else 2.0)
-            try:
-                conv = await ag_client.get_conversation(conversation_id)
-            except Exception as exc:
-                logger.warning("get_conversation error: %s", exc)
-                continue
+            await asyncio.sleep(1.0 if step < 25 else 2.0)
 
-            st = conv.get("state") or {}
-            ann = conv.get("annotations") or {}
-            run_state = st.get("runState", "")
-            title = ann.get("title") or title_hint or conversation_id[:8]
+            traj_status: str | None = None
+            traj_steps = 0
+            try:
+                traj_status, traj_steps = await ag_client.get_trajectory_status(conversation_id)
+            except Exception:
+                traj_status = None
+
+            is_idle: bool
+            if traj_status:
+                is_idle = traj_status == "CASCADE_RUN_STATUS_IDLE"
+            else:
+                try:
+                    conv = await ag_client.get_conversation(conversation_id)
+                except Exception as exc:
+                    logger.warning("get_conversation error: %s", exc)
+                    continue
+                st = conv.get("state") or {}
+                run_state = st.get("runState", "")
+                is_idle = run_state == "RUN_STATE_IDLE"
+
+            title = title_hint or conversation_id[:8]
             tstate = AntigravityClient.read_transcript_state(conversation_id)
             tools = tstate["tool_calls"]
+            cur_steps = max(tstate["steps"], traj_steps)
 
-            if run_state != "RUN_STATE_IDLE" and len(tools) > seen_tools:
+            if not is_idle or cur_steps > base_steps:
+                saw_activity = True
+
+            if not is_idle and len(tools) > seen_tools:
                 recent = tools[-5:]
-                tool_lines = "\n".join(
-                    f"• {t['name']}" for t in recent
-                )
-                status_text = (
-                    f"⚙️ {title}\n"
-                    f"Steps/tools ({len(tools)}):\n{tool_lines}"
-                )
+                tool_lines = "\n".join(f"• {t['name']}" for t in recent)
+                status_text = f"⚙️ {title}\nSteps/tools ({len(tools)}):\n{tool_lines}"
                 seen_tools = len(tools)
                 if status_text != last_status_text:
                     try:
@@ -326,9 +388,13 @@ async def watch_conversation(
                     except Exception:
                         pass
 
-            if run_state == "RUN_STATE_IDLE":
+            # When continuing in-place, give Antigravity a brief window to flip from IDLE -> RUNNING
+            if is_idle and wait_for_new_turn and not saw_activity and step < 12:
+                continue
+
+            if is_idle:
                 final_text = tstate["last_response"]
-                if final_text and final_text != prev_response:
+                if final_text and (final_text != prev_response or (saw_activity and cur_steps > base_steps)):
                     try:
                         await progress_msg.edit_text(f"✅ {title} — Done")
                     except Exception:
@@ -348,9 +414,7 @@ async def watch_conversation(
                                 )
                 else:
                     try:
-                        await progress_msg.edit_text(
-                            f"✅ {title} is idle.\nSummary: {st.get('summary', '(none)')}"
-                        )
+                        await progress_msg.edit_text(f"✅ {title} is idle.")
                     except Exception:
                         pass
                 return
@@ -364,12 +428,28 @@ async def watch_conversation(
         watch_tasks.pop(conversation_id, None)
 
 
-def start_watching(bot, chat_id: int, conversation_id: str, title_hint: str = "") -> None:
+def start_watching(
+    bot,
+    chat_id: int,
+    conversation_id: str,
+    title_hint: str = "",
+    baseline_steps: int | None = None,
+    baseline_response: str | None = None,
+    wait_for_new_turn: bool = False,
+) -> None:
     existing = watch_tasks.get(conversation_id)
     if existing and not existing.done():
         return
     watch_tasks[conversation_id] = asyncio.create_task(
-        watch_conversation(bot, chat_id, conversation_id, title_hint=title_hint)
+        watch_conversation(
+            bot,
+            chat_id,
+            conversation_id,
+            title_hint=title_hint,
+            baseline_steps=baseline_steps,
+            baseline_response=baseline_response,
+            wait_for_new_turn=wait_for_new_turn,
+        )
     )
 
 
@@ -499,20 +579,21 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     cfg = load_config()
     if not context.args:
-        await update.effective_message.reply_text(
-            f"Current model: {cfg.get('default_model', 'gemini-4-hydrogen-medium')}\n"
-            "Effort options: /model low | medium | high | extra_high\n"
-            "Tier aliases: /model flash | pro | flash_lite"
-        )
+        text, kb = await _render_usage(cfg, force_refresh=False)
+        await update.effective_message.reply_text(text, reply_markup=kb)
         return
     choice = context.args[0].strip().lower()
-    if choice in EFFORT_MODELS:
-        model_id = EFFORT_MODELS[choice][1]
-    elif choice in {"flash", "pro", "flash_lite"} or choice.startswith("gemini-"):
-        model_id = choice
-    else:
+    if choice == "refresh":
+        text, kb = await _render_usage(cfg, force_refresh=True)
+        await update.effective_message.reply_text(text, reply_markup=kb)
+        return
+    catalog = await ag_client.get_available_models(force=False)
+    current_model = cfg.get("default_model", catalog.get("default_model_id", "gemini-helium-medium"))
+    model_id = _resolve_model_choice(choice, current_model, catalog)
+    if not model_id:
         await update.effective_message.reply_text(
-            "Choose effort (low, medium, high, extra_high), tier (flash, pro, flash_lite), or a full model ID."
+            "Unknown or unavailable model. Use /model to browse live models, "
+            "/model refresh to update, or /model low|medium|high|xhigh."
         )
         return
     cfg["default_model"] = model_id
@@ -545,14 +626,21 @@ async def _render_status(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup
     return text, kb
 
 
-async def _render_usage(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+async def _render_usage(
+    cfg: dict[str, Any], force_refresh: bool = False
+) -> tuple[str, InlineKeyboardMarkup]:
     active_id = cfg.get("active_conversation_id")
     stats = AntigravityClient.get_usage_summary(active_id)
     act = stats["active"]
-    current_model = cfg.get("default_model", "flash")
+    catalog = await ag_client.get_available_models(force=force_refresh)
+    current_model = cfg.get("default_model", catalog.get("default_model_id", "gemini-helium-medium"))
+    source = catalog.get("source", "live")
+    source_note = {"live": "live", "cache": "cached", "fallback": "offline fallback"}.get(source, source)
+
     text = (
-        "📊 Antigravity Local Usage & Model\n\n"
+        "📊 Antigravity Models & Usage\n\n"
         f"Default Model: {current_model}\n"
+        f"Catalog: {source_note} ({len([m for m in catalog.get('models', []) if not m.get('disabled')])} available)\n"
         f"Today's Chats: {stats['today_chats']}\n"
         f"Today's Tokens: {stats['today_input']:,} in / {stats['today_cached']:,} cached / {stats['today_output']:,} out\n"
     )
@@ -561,28 +649,62 @@ async def _render_usage(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]
             f"\nActive Chat ({active_id[:8]} — {act['model']}):\n"
             f"Tokens: {act['input']:,} in / {act['cached']:,} cached / {act['output']:,} out\n"
         )
-    text += "\nNote: Remaining account quota % is not exposed by Antigravity's local API, so local transcript token totals are shown."
 
-    def e_btn(key: str) -> InlineKeyboardButton:
-        label, model_id = EFFORT_MODELS[key]
-        prefix = "✅ " if current_model == model_id else ""
-        return InlineKeyboardButton(f"{prefix}{label}", callback_data=f"model:{model_id}")
+    rows: list[list[InlineKeyboardButton]] = []
+    enabled_families = [f for f in (catalog.get("families") or []) if not f.get("disabled")]
+    if enabled_families:
+        for fam in enabled_families:
+            badge = " ✨" if fam.get("tag") == "New" else ""
+            q = fam.get("quota_remaining")
+            q_str = f" · {round(float(q) * 100)}% left" if isinstance(q, (int, float)) else ""
+            rows.append(
+                [InlineKeyboardButton(f"{fam['display_name']}{badge}{q_str}", callback_data="noop")]
+            )
+            level_row: list[InlineKeyboardButton] = []
+            for lvl in fam.get("levels") or []:
+                if lvl.get("disabled"):
+                    continue
+                short = LEVEL_SHORT_LABELS.get(lvl.get("suffix", ""), lvl.get("display_name", "?"))
+                prefix = "✅ " if current_model == lvl["id"] else ""
+                level_row.append(
+                    InlineKeyboardButton(f"{prefix}{short}", callback_data=f"model:{lvl['id']}")
+                )
+            if level_row:
+                rows.append(level_row)
 
-    def m_btn(m: str) -> InlineKeyboardButton:
-        prefix = "✅ " if current_model == m else ""
-        return InlineKeyboardButton(f"{prefix}{m}", callback_data=f"model:{m}")
+    enabled_extras = [m for m in (catalog.get("extras") or []) if not m.get("disabled")]
+    if enabled_extras:
+        for i in range(0, len(enabled_extras), 2):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"{'✅ ' if current_model == m['id'] else ''}{m['label']}",
+                        callback_data=f"model:{m['id']}",
+                    )
+                    for m in enabled_extras[i : i + 2]
+                ]
+            )
 
-    kb = InlineKeyboardMarkup(
+    locked = [m["label"] for m in (catalog.get("models") or []) if m.get("disabled")]
+    if locked:
+        text += f"\nPlan-locked: {', '.join(locked)}"
+
+    rows.append(
         [
-            [e_btn("low"), e_btn("medium"), e_btn("high"), e_btn("extra_high")],
-            [m_btn("flash_lite"), m_btn("flash"), m_btn("pro")],
-            [
-                InlineKeyboardButton("🔄 Refresh", callback_data="menu:usage"),
-                InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
-            ],
+            InlineKeyboardButton(
+                f"{'✅ ' if current_model == t else ''}{t}",
+                callback_data=f"model:{t}",
+            )
+            for t in TIER_ALIASES
         ]
     )
-    return text, kb
+    rows.append(
+        [
+            InlineKeyboardButton("🔄 Refresh Models", callback_data="models:refresh"),
+            InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def _render_volume(state: tuple[int, bool] | None = None) -> tuple[str, InlineKeyboardMarkup]:
@@ -784,6 +906,55 @@ async def cmd_sleep(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _prompt_power(update, "sleep")
 
 
+async def _render_update(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    info = await asyncio.to_thread(check_for_updates)
+    auto_on = cfg.get("auto_update", True)
+    auto_label = "✅ Auto-Update: ON" if auto_on else "❌ Auto-Update: OFF"
+
+    lines = [
+        "🔄 <b>Companion Update Status</b>",
+        f"Branch: <code>{html.escape(info['branch'])}</code>",
+        f"Installed: <code>{html.escape(info['short_sha'])}</code> — {html.escape(info.get('subject') or 'n/a')}",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if info.get("error"):
+        lines.append(f"\n⚠️ Check failed: <code>{html.escape(info['error'])}</code>")
+    elif info.get("has_update"):
+        lines.append(
+            f"\n🆕 <b>Update available</b> ({info['behind_count']} new commit(s), "
+            f"latest <code>{html.escape(info['remote_sha'])}</code>)"
+        )
+        lines.append(f"<b>Headline:</b> {html.escape(info['headline'])}")
+        if len(info.get("commits") or []) > 1:
+            lines.append("\nChanges:")
+            for c in info["commits"][:5]:
+                lines.append(f"• {html.escape(c)}")
+        if info.get("dirty"):
+            lines.append("\n⚠️ Working tree has local tracked changes — commit/stash before updating.")
+        else:
+            rows.append([InlineKeyboardButton("⬆️ Update & Restart Now", callback_data="update:apply")])
+    else:
+        lines.append("\n✅ You are running the latest version.")
+
+    rows.append([InlineKeyboardButton(auto_label, callback_data="perm:auto_update")])
+    rows.append(
+        [
+            InlineKeyboardButton("🔍 Check Again", callback_data="menu:update"),
+            InlineKeyboardButton("⬅️ Back", callback_data="menu:home"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb = await _render_update(cfg)
+    await update.effective_message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
 async def _dispatch_to_antigravity(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -795,7 +966,7 @@ async def _dispatch_to_antigravity(
     active_id = None if force_new else cfg.get("active_conversation_id")
     project_id = cfg.get("project_id")
     keep_title: str | None = title_override
-    prev_is_telegram = False
+    selected_model = cfg.get("default_model", "gemini-helium-medium")
 
     launch_notice = None
     if ag_client._endpoint is None:
@@ -821,50 +992,82 @@ async def _dispatch_to_antigravity(
         "tables or file:// links; use bold or `code` sparingly)."
     )
 
-    prompt_to_send = user_text
+    # Fast in-place continuation via SendUserCascadeMessage (no new chat created!)
     if active_id:
+        title_hint = active_id[:8]
         try:
             prev_conv = await ag_client.get_conversation(active_id)
             prev_ann = prev_conv.get("annotations") or {}
-            prev_meta = prev_conv.get("metadata") or {}
             prev_st = prev_conv.get("state") or {}
-            prev_title = prev_ann.get("title") or prev_st.get("summary") or active_id[:8]
-            keep_title = prev_ann.get("title") or f"📱 {prev_title[:42]}"
-            project_id = prev_meta.get("projectId") or project_id
-            if project_id == "outside-of-project":
-                project_id = cfg.get("project_id")
-            tags = set(prev_meta.get("tags") or []) | set(prev_ann.get("tags") or [])
-            prev_is_telegram = "telegram" in tags
-
-            tpath, _ = AntigravityClient.transcript_paths(active_id)
-            prompt_to_send = (
-                f"[Telegram Bridge Continuation of '{prev_title}' ({active_id})]\n"
-                f"Prior transcript: {tpath}\n"
-                f"{tg_style_note}\n"
-                f"If the user asks to send a file back to Telegram, include "
-                f"[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
-                f"User message:\n{user_text}"
-            )
+            title_hint = prev_ann.get("title") or prev_st.get("summary") or active_id[:8]
         except Exception:
-            active_id = None
+            pass
 
-    if not active_id:
-        if not keep_title:
-            clean_preview = " ".join(user_text.split())[:42]
-            keep_title = f"📱 {clean_preview}" if clean_preview else "📱 Telegram Chat"
-        prompt_to_send = (
-            "[Telegram Bridge Task]\n"
-            f"{tg_style_note}\n"
+        baseline = AntigravityClient.read_transcript_state(active_id)
+        try:
+            _, traj_steps = await ag_client.get_trajectory_status(active_id)
+            base_steps = max(baseline["steps"], traj_steps)
+        except Exception:
+            base_steps = baseline["steps"]
+
+        followup_text = (
+            f"[Telegram] {tg_style_note}\n"
             "If the user asks to send a file back to Telegram, include "
             "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
-            f"User message:\n{user_text}"
+            f"{user_text}"
         )
+        try:
+            await ag_client.send_message(active_id, followup_text, model=selected_model)
+            if launch_notice:
+                try:
+                    await launch_notice.delete()
+                except Exception:
+                    pass
+            if cfg.get("auto_watch", True):
+                start_watching(
+                    context.bot,
+                    update.effective_chat.id,
+                    active_id,
+                    title_hint=title_hint,
+                    baseline_steps=base_steps,
+                    baseline_response=baseline["last_response"],
+                    wait_for_new_turn=True,
+                )
+            else:
+                await update.effective_message.reply_text(
+                    f"📨 Sent to chat `{active_id[:8]}`. Use /watch to follow it."
+                )
+            return
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code == 404:
+                logger.info("Active chat %s not found, creating a fresh chat instead", active_id)
+                active_id = None
+            else:
+                if launch_notice:
+                    try:
+                        await launch_notice.delete()
+                    except Exception:
+                        pass
+                await update.effective_message.reply_text(f"❌ Could not reach Antigravity: {exc}")
+                return
+
+    if not keep_title:
+        clean_preview = " ".join(user_text.split())[:42]
+        keep_title = f"📱 {clean_preview}" if clean_preview else "📱 Telegram Chat"
+    prompt_to_send = (
+        "[Telegram Bridge Task]\n"
+        f"{tg_style_note}\n"
+        "If the user asks to send a file back to Telegram, include "
+        "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
+        f"User message:\n{user_text}"
+    )
 
     try:
         conv = await ag_client.create_conversation(
             prompt_text=prompt_to_send,
             title=keep_title,
-            model=cfg.get("default_model", "gemini-4-hydrogen-medium"),
+            model=selected_model,
             tags=["telegram"],
             project_id=project_id,
         )
@@ -885,16 +1088,6 @@ async def _dispatch_to_antigravity(
 
     new_id = conv.get("id")
     if new_id:
-        # Auto-archive the previous Telegram-tagged turn in the background
-        if active_id and prev_is_telegram and new_id != active_id:
-            async def _archive_old(old_id: str) -> None:
-                try:
-                    await ag_client.update_conversation(old_id, {"archived": True})
-                except Exception as exc:
-                    logger.warning("Failed to archive old telegram turn %s: %s", old_id, exc)
-
-            asyncio.create_task(_archive_old(active_id))
-
         cfg["active_conversation_id"] = new_id
         save_config(cfg)
         if cfg.get("auto_watch", True):
@@ -978,6 +1171,31 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif data == "menu:usage":
         text, kb = await _render_usage(cfg)
         await query.edit_message_text(text, reply_markup=kb)
+    elif data == "menu:update":
+        text, kb = await _render_update(cfg)
+        try:
+            await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        except BadRequest:
+            pass
+    elif data == "update:apply":
+        await query.edit_message_text("⏳ Pulling latest update from GitHub...")
+        res = await asyncio.to_thread(apply_update, "origin", "main", False)
+        if res.get("updated"):
+            headline = html.escape(res.get("headline") or "Latest changes")
+            await query.edit_message_text(
+                f"✅ <b>Updated &amp; restarting...</b>\n"
+                f"Version: <code>{html.escape(res.get('new_sha', '?'))}</code>\n"
+                f"Headline: {headline}",
+                parse_mode=ParseMode.HTML,
+            )
+            await asyncio.sleep(1.0)
+            restart_bot_process(PID_PATH)
+        else:
+            await query.edit_message_text(
+                f"ℹ️ {html.escape(res.get('message') or 'No update applied.')}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="menu:update")]]),
+            )
     elif data == "menu:volume":
         text, kb = await _render_volume()
         try:
@@ -992,14 +1210,27 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await query.edit_message_text(text, reply_markup=kb)
         except Exception:
             pass
+    elif data == "noop":
+        return
+    elif data == "models:refresh":
+        text, kb = await _render_usage(cfg, force_refresh=True)
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except BadRequest:
+            pass
     elif data.startswith("model:"):
         choice = data.split(":", 1)[1]
-        valid_ids = {v[1] for v in EFFORT_MODELS.values()} | {"flash", "pro", "flash_lite"}
-        if choice in valid_ids:
-            cfg["default_model"] = choice
+        catalog = await ag_client.get_available_models(force=False)
+        current_model = cfg.get("default_model", catalog.get("default_model_id", "gemini-helium-medium"))
+        model_id = _resolve_model_choice(choice, current_model, catalog)
+        if model_id:
+            cfg["default_model"] = model_id
             save_config(cfg)
-        text, kb = await _render_usage(cfg)
-        await query.edit_message_text(text, reply_markup=kb)
+        text, kb = await _render_usage(cfg, force_refresh=False)
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except BadRequest:
+            pass
     elif data == "menu:screenshot":
         if not cfg["permissions"].get("allow_screenshot"):
             await query.message.reply_text("🚫 Screenshot permission is OFF.")
@@ -1056,10 +1287,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         key = data.split(":", 1)[1]
         if key == "auto_watch":
             cfg["auto_watch"] = not cfg.get("auto_watch", True)
+            save_config(cfg)
+            await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
+        elif key == "auto_update":
+            cfg["auto_update"] = not cfg.get("auto_update", True)
+            save_config(cfg)
+            text, kb = await _render_update(cfg)
+            try:
+                await query.edit_message_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+            except BadRequest:
+                await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
         elif key in cfg["permissions"]:
             cfg["permissions"][key] = not cfg["permissions"][key]
-        save_config(cfg)
-        await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
+            save_config(cfg)
+            await query.message.edit_reply_markup(reply_markup=_perms_keyboard(cfg))
     elif data == "chat:clear":
         cfg["active_conversation_id"] = None
         save_config(cfg)
@@ -1200,12 +1441,25 @@ async def on_file(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def _send_startup_ping(application: Application) -> None:
     host = socket.gethostname()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    text = (
-        f"🟢 <b>PC Started &amp; Bridge Online</b>\n"
-        f"Host: <code>{html.escape(host)}</code>\n"
-        f"Time: <code>{now_str}</code>\n"
-        f"Antigravity Telegram Bridge initialized and is running smoothly."
-    )
+    ver = get_current_version()
+    notice = consume_update_notice()
+    if notice:
+        mode = "Auto-updated" if notice.get("auto") else "Updated"
+        headline = html.escape(str(notice.get("headline") or ver["subject"] or "Latest changes"))
+        text = (
+            f"✅ <b>{mode} &amp; Bridge Online</b>\n"
+            f"Version: <code>{html.escape(str(notice.get('prev_sha', '?')))}</code> → "
+            f"<code>{html.escape(str(notice.get('new_sha', ver['short_sha'])))}</code>\n"
+            f"Headline: {headline}\n"
+            f"Host: <code>{html.escape(host)}</code> | <code>{now_str}</code>"
+        )
+    else:
+        text = (
+            f"🟢 <b>PC Started &amp; Bridge Online</b>\n"
+            f"Host: <code>{html.escape(host)}</code> | <code>{html.escape(ver['short_sha'])}</code>\n"
+            f"Time: <code>{now_str}</code>\n"
+            f"Antigravity Telegram Bridge initialized and is running smoothly."
+        )
     for attempt in range(4):
         try:
             await application.bot.send_message(
@@ -1244,6 +1498,7 @@ async def post_init(application: Application) -> None:
                 BotCommand("get", "Send a file or zipped folder from PC"),
                 BotCommand("sh", "Run a PowerShell command"),
                 BotCommand("perms", "Toggle bridge permissions"),
+                BotCommand("update", "Check & install GitHub updates"),
                 BotCommand("lock", "Lock PC"),
                 BotCommand("sleep", "Sleep PC"),
                 BotCommand("restart", "Restart PC (with confirmation)"),
@@ -1264,6 +1519,16 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 def main() -> None:
+    cfg = load_config()
+    if cfg.get("auto_update", True) and os.environ.get("AG_SKIP_AUTOUPDATE_ONCE") != "1":
+        logger.info("Checking for GitHub updates on boot...")
+        upd = apply_update(auto=True)
+        if upd.get("updated"):
+            logger.info("Auto-updated: %s (%s). Restarting...", upd.get("message"), upd.get("headline"))
+            restart_bot_process(PID_PATH)
+        elif upd.get("error"):
+            logger.warning("Auto-update check skipped: %s", upd.get("error"))
+
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     request = HTTPXRequest(
         connection_pool_size=32,
@@ -1305,6 +1570,7 @@ def main() -> None:
     app.add_handler(CommandHandler("vol", cmd_volume))
     app.add_handler(CommandHandler("volume", cmd_volume))
     app.add_handler(CommandHandler("perms", cmd_perms))
+    app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CommandHandler("screenshot", cmd_screenshot))
     app.add_handler(CommandHandler("get", cmd_get_file))
     app.add_handler(CommandHandler("sendfile", cmd_get_file))

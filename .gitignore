@@ -4,4 +4,6 @@ __pycache__/
 *.log
 bot.pid
 config.json
+models_cache.json
+.update_notice.json
 inbox/

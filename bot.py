@@ -414,6 +414,8 @@ async def watch_conversation(
     prev_response = baseline_response if baseline_response is not None else initial_state["last_response"]
     base_steps = baseline_steps if baseline_steps is not None else initial_state["steps"]
     saw_activity = not wait_for_new_turn
+    waiting_for_subagent = False
+    subagent_wait_polls = 0
 
     try:
         for step in range(540):  # up to ~17 minutes (1s fast poll initially, then 2s)
@@ -446,6 +448,9 @@ async def watch_conversation(
 
             if not is_idle or cur_steps > base_steps:
                 saw_activity = True
+                if waiting_for_subagent and not is_idle:
+                    waiting_for_subagent = False
+                    subagent_wait_polls = 0
 
             if not is_idle:
                 turn_tools = tools[initial_tool_count:]
@@ -476,6 +481,21 @@ async def watch_conversation(
                         except Exception:
                             pass
 
+            # Keep waiting after an interim subagent launch reply so we catch the wakeup result!
+            if is_idle and waiting_for_subagent and not saw_activity:
+                subagent_wait_polls += 1
+                if draft_ok and subagent_wait_polls % 5 == 0:
+                    await send_rich_draft(
+                        BOT_TOKEN,
+                        chat_id,
+                        draft_id,
+                        build_thinking_blocks("Waiting for subagent to finish...", heading=title),
+                        can_stop=True,
+                    )
+                if subagent_wait_polls < 120:  # up to ~4 minutes for slow subagents/image gen
+                    continue
+                return
+
             # When continuing in-place, give Antigravity a brief window to flip from IDLE -> RUNNING
             if is_idle and wait_for_new_turn and not saw_activity and step < 12:
                 continue
@@ -484,7 +504,8 @@ async def watch_conversation(
                 final_text = tstate["last_response"]
                 turn_tools = tools[initial_tool_count:]
                 if final_text and (final_text != prev_response or (saw_activity and cur_steps > base_steps)):
-                    if progress_msg is not None:
+                    launched_subagent = any(t.get("name") == "invoke_subagent" for t in turn_tools)
+                    if progress_msg is not None and not launched_subagent:
                         try:
                             await progress_msg.edit_text(f"✅ {title} — Done")
                         except Exception:
@@ -505,6 +526,26 @@ async def watch_conversation(
                                     chat_id=chat_id,
                                     text=f"⚠️ Failed to send file `{match.strip()}`: {f_exc}",
                                 )
+
+                    if launched_subagent:
+                        # Reset turn tracking and stay alive for the subagent's wakeup response!
+                        prev_response = final_text
+                        base_steps = cur_steps
+                        initial_tool_count = len(tools)
+                        seen_tools = initial_tool_count
+                        saw_activity = False
+                        waiting_for_subagent = True
+                        subagent_wait_polls = 0
+                        draft_id = (draft_id + 1) & 0x7FFFFFFF
+                        if use_rich:
+                            draft_ok = await send_rich_draft(
+                                BOT_TOKEN,
+                                chat_id,
+                                draft_id,
+                                build_thinking_blocks("Waiting for subagent to finish...", heading=title),
+                                can_stop=True,
+                            )
+                        continue
                 else:
                     if progress_msg is not None:
                         try:
@@ -1092,17 +1133,10 @@ async def _dispatch_to_antigravity(
                 return
 
     if cfg.get("rich_messages", True):
-        tg_style_note = (
-            "Formatting: The user is reading this in Telegram with Rich Messages enabled. "
-            "Use clean Markdown freely (headings, aligned tables, checklists, code blocks, "
-            "math, and concise paragraphs), and avoid raw file:// links."
-        )
+        tg_tag = "[Telegram | Rich]"
     else:
-        tg_style_note = (
-            "Formatting: The user is reading this in Telegram (compact mode). Keep your reply "
-            "clean, concise, and minimal (short paragraphs, simple bullet points, no markdown "
-            "tables or file:// links; use bold or `code` sparingly)."
-        )
+        tg_tag = "[Telegram | Compact]"
+    send_file_hint = " (Reply with [SEND_FILE: C:\\path\\file] to send files back.)"
 
     # Fast in-place continuation via SendUserCascadeMessage (no new chat created!)
     if active_id:
@@ -1122,12 +1156,7 @@ async def _dispatch_to_antigravity(
         except Exception:
             base_steps = baseline["steps"]
 
-        followup_text = (
-            f"[Telegram] {tg_style_note}\n"
-            "If the user asks to send a file back to Telegram, include "
-            "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
-            f"{user_text}"
-        )
+        followup_text = f"{tg_tag}{send_file_hint}\n{user_text}"
         try:
             await ag_client.send_message(active_id, followup_text, model=selected_model)
             if launch_notice:
@@ -1167,13 +1196,7 @@ async def _dispatch_to_antigravity(
     if not keep_title:
         clean_preview = " ".join(user_text.split())[:42]
         keep_title = f"📱 {clean_preview}" if clean_preview else "📱 Telegram Chat"
-    prompt_to_send = (
-        "[Telegram Bridge Task]\n"
-        f"{tg_style_note}\n"
-        "If the user asks to send a file back to Telegram, include "
-        "[SEND_FILE: C:\\absolute\\path\\to\\file] in your final reply.\n\n"
-        f"User message:\n{user_text}"
-    )
+    prompt_to_send = f"{tg_tag}{send_file_hint}\n{user_text}"
 
     try:
         conv = await ag_client.create_conversation(

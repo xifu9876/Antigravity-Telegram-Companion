@@ -33,7 +33,8 @@ def main() -> None:
     parser.add_argument("message", nargs="?", default="", help="Message or caption text")
     parser.add_argument("--file", "-f", help="Path to a file to send as a document")
     parser.add_argument("--photo", "-p", help="Path to an image to send as a photo")
-    parser.add_argument("--raw", action="store_true", help="Send plain text without HTML formatting")
+    parser.add_argument("--raw", action="store_true", help="Send plain text without formatting")
+    parser.add_argument("--compact", action="store_true", help="Use compact HTML instead of Rich Messages")
     args = parser.parse_args()
 
     api_base = f"https://api.telegram.org/bot{token}"
@@ -66,6 +67,14 @@ def main() -> None:
         else:
             if not args.message:
                 raise SystemExit("Provide a message, --file, or --photo.")
+            if not args.raw and not args.compact:
+                rich_resp = client.post(
+                    f"{api_base}/sendRichMessage",
+                    json={"chat_id": chat_id, "rich_message": {"markdown": args.message[:30000]}},
+                )
+                if rich_resp.status_code == 200 and rich_resp.json().get("ok"):
+                    print("Sent to Telegram.")
+                    return
             payload: dict[str, object] = {
                 "chat_id": chat_id,
                 "text": formatted[:4096],

@@ -174,3 +174,74 @@ def summarize_live_tools(tool_calls: list[dict[str, Any]]) -> tuple[str, str]:
     recent = [str(tc.get("name") or "tool") for tc in tool_calls[-4:]]
     body = "Recent: " + " -> ".join(recent)
     return thinking_line, body
+
+
+def _serialize_reply_markup(reply_markup: Any | None) -> dict[str, Any] | None:
+    if reply_markup is None:
+        return None
+    if isinstance(reply_markup, dict):
+        return reply_markup
+    if hasattr(reply_markup, "to_dict"):
+        return reply_markup.to_dict()
+    return None
+
+
+async def send_rich_menu(
+    bot_token: str,
+    chat_id: int,
+    markdown_text: str,
+    reply_markup: Any | None = None,
+) -> bool:
+    """Send a native Bot API 10.1+ Rich Markdown message with optional inline keyboard."""
+    url = f"https://api.telegram.org/bot{bot_token}/sendRichMessage"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "rich_message": {"markdown": markdown_text},
+    }
+    rm = _serialize_reply_markup(reply_markup)
+    if rm is not None:
+        payload["reply_markup"] = rm
+    client = _get_client()
+    try:
+        resp = await client.post(url, json=payload)
+        data = resp.json()
+        if not data.get("ok"):
+            logger.warning("sendRichMenu failed: %s", data.get("description"))
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("sendRichMenu error: %s", exc)
+        return False
+
+
+async def edit_rich_menu(
+    bot_token: str,
+    chat_id: int,
+    message_id: int,
+    markdown_text: str,
+    reply_markup: Any | None = None,
+) -> bool:
+    """Edit an existing message into a native Bot API 10.1+ Rich Markdown message with keyboard."""
+    url = f"https://api.telegram.org/bot{bot_token}/editMessageText"
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "rich_message": {"markdown": markdown_text},
+    }
+    rm = _serialize_reply_markup(reply_markup)
+    if rm is not None:
+        payload["reply_markup"] = rm
+    client = _get_client()
+    try:
+        resp = await client.post(url, json=payload)
+        data = resp.json()
+        if not data.get("ok"):
+            desc = str(data.get("description") or "")
+            if "message is not modified" in desc.lower():
+                return True
+            logger.warning("editRichMenu failed: %s", desc)
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("editRichMenu error: %s", exc)
+        return False

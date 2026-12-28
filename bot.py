@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import socket
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "project_id": None,
     "default_model": "gemini-helium-medium",
     "auto_watch": True,
+    "watch_all_chats": False,
     "auto_update": True,
     "rich_messages": True,
     "permissions": {
@@ -110,6 +112,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "allow_shutdown": True,
         "allow_files": True,
         "allow_screenshot": True,
+        "allow_approvals": True,
     },
 }
 
@@ -172,6 +175,24 @@ def save_config(cfg: dict[str, Any]) -> None:
 
 ag_client = AntigravityClient()
 watch_tasks: dict[str, asyncio.Task[None]] = {}
+pending_interactions: dict[str, dict[str, Any]] = {}
+notified_waiting_steps: dict[tuple[str, int], str] = {}
+pending_workflow: dict[int, str] = {}
+monitor_task: asyncio.Task[None] | None = None
+
+AG_WORKFLOWS: tuple[tuple[str, str, str], ...] = (
+    ("plan", "/plan", "📋 /plan"),
+    ("grill_me", "/grill-me", "🔥 /grill-me"),
+    ("brainstorm", "/brainstorming", "💡 /brainstorming"),
+    ("boost", "/boost", "🚀 /boost"),
+    ("compact", "/compact", "🧹 /compact"),
+    ("verify", "/verify-and-stop", "✅ /verify-and-stop"),
+)
+AG_WORKFLOW_ALIASES: dict[str, str] = {
+    **{tg_cmd: ag_cmd for tg_cmd, ag_cmd, _ in AG_WORKFLOWS},
+    "grill": "/grill-me",
+    "brainstorming": "/brainstorming",
+}
 CHATS_PER_PAGE = 8
 CHATS_CACHE_TTL = 15.0
 _chats_cache: dict[str, Any] = {"items": [], "fetched_at": 0.0}
@@ -369,15 +390,18 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🆕 New Chat", callback_data="menu:new"),
             ],
             [
-                InlineKeyboardButton("🖥 PC Status", callback_data="menu:status"),
+                InlineKeyboardButton("🧩 Workflows", callback_data="menu:workflows"),
                 InlineKeyboardButton("📊 Model & Usage", callback_data="menu:usage"),
             ],
             [
+                InlineKeyboardButton("🖥 PC Status", callback_data="menu:status"),
                 InlineKeyboardButton("📸 Screenshot", callback_data="menu:screenshot"),
-                InlineKeyboardButton("🔊 Volume", callback_data="menu:volume"),
             ],
             [
+                InlineKeyboardButton("🔊 Volume", callback_data="menu:volume"),
                 InlineKeyboardButton("⚡ Power", callback_data="menu:power"),
+            ],
+            [
                 InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
             ],
         ]
@@ -453,6 +477,7 @@ def _render_home(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str | 
 def _render_settings(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str | None]:
     rich_on = bool(cfg.get("rich_messages", True))
     watch_on = bool(cfg.get("auto_watch", True))
+    pc_watch_on = bool(cfg.get("watch_all_chats", True))
     upd_on = bool(cfg.get("auto_update", True))
     ver = get_current_version()
 
@@ -469,6 +494,12 @@ def _render_settings(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, st
                 InlineKeyboardButton(
                     f"👁 Auto-Watch: {'✅ ON' if watch_on else '❌ OFF'}",
                     callback_data="perm:auto_watch",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"🖥 Watch PC Chats: {'✅ ON' if pc_watch_on else '❌ OFF'}",
+                    callback_data="perm:watch_all_chats",
                 )
             ],
             [
@@ -490,6 +521,7 @@ def _render_settings(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, st
             [
                 ["Formatting", mode_str],
                 ["Auto-Watch", "ON" if watch_on else "OFF"],
+                ["Watch PC Chats", "ON" if pc_watch_on else "OFF"],
                 ["Auto-Update", "ON" if upd_on else "OFF"],
                 ["Version", f"`{ver['short_sha']}`"],
             ],
@@ -500,6 +532,7 @@ def _render_settings(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, st
         "⚙️ <b>Settings</b>\n\n"
         f"Formatting: <code>{mode_str}</code>\n"
         f"Auto-Watch: <code>{'ON' if watch_on else 'OFF'}</code>\n"
+        f"Watch PC Chats: <code>{'ON' if pc_watch_on else 'OFF'}</code>\n"
         f"Auto-Update: <code>{'ON' if upd_on else 'OFF'}</code>\n"
         f"Version: <code>{html.escape(ver['short_sha'])}</code>"
     )
@@ -515,6 +548,7 @@ def _perms_keyboard(cfg: dict[str, Any]) -> InlineKeyboardMarkup:
 
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton(label("Remote Approvals", "allow_approvals"), callback_data="perm:allow_approvals")],
             [InlineKeyboardButton(label("Shell (/sh)", "allow_shell"), callback_data="perm:allow_shell")],
             [InlineKeyboardButton(label("Power (/shutdown)", "allow_shutdown"), callback_data="perm:allow_shutdown")],
             [InlineKeyboardButton(label("Files (/get & upload)", "allow_files"), callback_data="perm:allow_files")],
@@ -536,6 +570,194 @@ def _format_conv_label(conv: dict[str, Any], active_id: str | None) -> str:
     return f"{icon} {title}{star}"
 
 
+def _register_pending_interaction(
+    conversation_id: str,
+    trajectory_id: str,
+    step: dict[str, Any],
+) -> str:
+    """Register a waiting step and return a short 10-char callback token."""
+    if len(pending_interactions) > 200:
+        for old_key in list(pending_interactions.keys())[:100]:
+            pending_interactions.pop(old_key, None)
+    token = uuid.uuid4().hex[:10]
+    pending_interactions[token] = {
+        "conversation_id": conversation_id,
+        "trajectory_id": trajectory_id,
+        "step_index": step["step_index"],
+        "kind": step["kind"],
+        "spec": step.get("spec") or {},
+        "handled": False,
+        "chat_id": None,
+        "message_id": None,
+    }
+    return token
+
+
+def _build_waiting_alert(
+    title: str,
+    conversation_id: str,
+    trajectory_id: str,
+    step: dict[str, Any],
+    allow_buttons: bool = True,
+) -> tuple[str, InlineKeyboardMarkup | None, str | None]:
+    """Build Telegram alert text + inline approval buttons for a WAITING step."""
+    kind = step["kind"]
+    spec = step.get("spec") or {}
+    token = _register_pending_interaction(conversation_id, trajectory_id, step)
+    safe_title = html.escape(title or conversation_id[:8])
+
+    if kind == "runCommand":
+        cmd = str(spec.get("proposedCommandLine") or spec.get("commandLine") or "(command)")
+        body = (
+            f"⏸ <b>Waiting for Command Approval</b>\n"
+            f"Chat: <code>{safe_title}</code>\n"
+            f"<pre>{html.escape(cmd[:1500])}</pre>"
+        )
+        kb = (
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Approve", callback_data=f"appr:{token}:yes"),
+                        InlineKeyboardButton("❌ Reject", callback_data=f"appr:{token}:no"),
+                    ]
+                ]
+            )
+            if allow_buttons and trajectory_id
+            else None
+        )
+        return body, kb, token
+
+    if kind in {"permission", "filePermission"}:
+        target = str(spec.get("absolutePathUri") or (spec.get("resource") or {}).get("target") or "(resource)")
+        reason = str(spec.get("blockReason") or "").replace("BLOCK_REASON_", "")
+        reason_line = f"\nReason: <code>{html.escape(reason)}</code>" if reason and reason != "UNSPECIFIED" else ""
+        body = (
+            f"⏸ <b>Waiting for Permission Approval</b>\n"
+            f"Chat: <code>{safe_title}</code>{reason_line}\n"
+            f"Target: <code>{html.escape(target[:1000])}</code>"
+        )
+        kb = (
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Allow", callback_data=f"appr:{token}:yes"),
+                        InlineKeyboardButton("❌ Deny", callback_data=f"appr:{token}:no"),
+                    ]
+                ]
+            )
+            if allow_buttons and trajectory_id
+            else None
+        )
+        return body, kb, token
+
+    if kind in {"mcp", "openBrowserUrl"}:
+        target = str(spec.get("url") or spec.get("toolName") or spec.get("serverName") or kind)
+        label_kind = "Browser URL" if kind == "openBrowserUrl" else "MCP Tool"
+        body = (
+            f"⏸ <b>Waiting for {label_kind} Approval</b>\n"
+            f"Chat: <code>{safe_title}</code>\n"
+            f"Target: <code>{html.escape(target[:1000])}</code>"
+        )
+        kb = (
+            InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton("✅ Allow", callback_data=f"appr:{token}:yes"),
+                        InlineKeyboardButton("❌ Deny", callback_data=f"appr:{token}:no"),
+                    ]
+                ]
+            )
+            if allow_buttons and trajectory_id
+            else None
+        )
+        return body, kb, token
+
+    if kind == "askQuestion":
+        questions = spec.get("questions") or []
+        q0 = questions[0] if questions and isinstance(questions[0], dict) else {}
+        q_text = str(q0.get("question") or "Antigravity asked a question.")
+        options = q0.get("options") or []
+        is_multi = bool(q0.get("isMultiSelect", False))
+        body = (
+            f"❓ <b>Waiting for Your Answer</b>\n"
+            f"Chat: <code>{safe_title}</code>\n\n"
+            f"{html.escape(q_text[:1500])}"
+        )
+        rows: list[list[InlineKeyboardButton]] = []
+        if allow_buttons and trajectory_id and len(questions) == 1 and not is_multi and options:
+            for idx, opt in enumerate(options[:5]):
+                opt_label = str(opt.get("text") if isinstance(opt, dict) else opt)[:48]
+                rows.append([InlineKeyboardButton(opt_label, callback_data=f"appr:{token}:opt:{idx}")])
+            rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"appr:{token}:no")])
+        elif allow_buttons and trajectory_id:
+            body += "\n\n<i>Multi-part question — answer on PC or tap Cancel.</i>"
+            rows.append([InlineKeyboardButton("❌ Cancel", callback_data=f"appr:{token}:no")])
+        return body, (InlineKeyboardMarkup(rows) if rows else None), token
+
+    body = (
+        f"⏸ <b>Waiting for User Input on PC</b>\n"
+        f"Chat: <code>{safe_title}</code>\n"
+        f"Prompt type: <code>{html.escape(str(kind))}</code>"
+    )
+    return body, None, token
+
+
+async def _notify_waiting_step(
+    bot,
+    chat_id: int,
+    title: str,
+    conversation_id: str,
+    trajectory_id: str,
+    step: dict[str, Any],
+) -> None:
+    key = (conversation_id, step["step_index"])
+    if key in notified_waiting_steps:
+        return
+    cfg = load_config()
+    allow_approvals = bool(cfg["permissions"].get("allow_approvals", True))
+    text, kb, token = _build_waiting_alert(
+        title, conversation_id, trajectory_id, step, allow_buttons=allow_approvals
+    )
+    if not allow_approvals and kb is None:
+        text += "\n<i>(Remote approvals OFF in /perms)</i>"
+    try:
+        msg = await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+        notified_waiting_steps[key] = token or ""
+        if token and token in pending_interactions:
+            pending_interactions[token]["chat_id"] = msg.chat_id
+            pending_interactions[token]["message_id"] = msg.message_id
+    except Exception as exc:
+        logger.warning("Failed sending waiting approval alert: %s", exc)
+
+
+async def _resolve_cleared_waiting_steps(
+    bot, conversation_id: str, active_indices: set[int]
+) -> None:
+    stale = [
+        (cid, sidx)
+        for (cid, sidx) in list(notified_waiting_steps.keys())
+        if cid == conversation_id and sidx not in active_indices
+    ]
+    for key in stale:
+        token = notified_waiting_steps.pop(key, "")
+        entry = pending_interactions.get(token)
+        if entry and not entry.get("handled") and entry.get("chat_id") and entry.get("message_id"):
+            entry["handled"] = True
+            try:
+                await bot.edit_message_text(
+                    chat_id=entry["chat_id"],
+                    message_id=entry["message_id"],
+                    text="☑️ Approval resolved on PC — resuming task.",
+                )
+            except Exception:
+                pass
+
+
 async def watch_conversation(
     bot,
     chat_id: int,
@@ -545,7 +767,7 @@ async def watch_conversation(
     baseline_response: str | None = None,
     wait_for_new_turn: bool = False,
 ) -> None:
-    """Poll a conversation until IDLE, streaming native thinking drafts or editing progress."""
+    """Poll a conversation until IDLE + 0 running tasks, alerting on WAITING steps."""
     cfg_start = load_config()
     use_rich = bool(cfg_start.get("rich_messages", True))
     draft_id = max(1, int(asyncio.get_running_loop().time() * 1000) & 0x7FFFFFFF)
@@ -583,14 +805,32 @@ async def watch_conversation(
 
             traj_status: str | None = None
             traj_steps = 0
+            traj_id = ""
+            waiting_steps: list[dict[str, Any]] = []
+            running_bg = 0
             try:
-                traj_status, traj_steps = await ag_client.get_trajectory_status(conversation_id)
+                traj = await ag_client.get_trajectory(conversation_id)
+                inspected = AntigravityClient.inspect_trajectory_state(traj)
+                traj_status = inspected["status"]
+                traj_steps = inspected["num_total_steps"]
+                traj_id = inspected["trajectory_id"]
+                waiting_steps = inspected["waiting_steps"]
+                running_bg = inspected["running_background_count"]
             except Exception:
                 traj_status = None
 
-            is_idle: bool
-            if traj_status:
-                is_idle = traj_status == "CASCADE_RUN_STATUS_IDLE"
+            title = title_hint or conversation_id[:8]
+            if traj_status is not None:
+                await _resolve_cleared_waiting_steps(
+                    bot, conversation_id, {w["step_index"] for w in waiting_steps}
+                )
+                for w in waiting_steps:
+                    await _notify_waiting_step(bot, chat_id, title, conversation_id, traj_id, w)
+                is_idle = (
+                    traj_status == "CASCADE_RUN_STATUS_IDLE"
+                    and running_bg == 0
+                    and not waiting_steps
+                )
             else:
                 try:
                     conv = await ag_client.get_conversation(conversation_id)
@@ -601,7 +841,6 @@ async def watch_conversation(
                 run_state = st.get("runState", "")
                 is_idle = run_state == "RUN_STATE_IDLE"
 
-            title = title_hint or conversation_id[:8]
             tstate = AntigravityClient.read_transcript_state(conversation_id)
             tools = tstate["tool_calls"]
             cur_steps = max(tstate["steps"], traj_steps)
@@ -615,7 +854,13 @@ async def watch_conversation(
             if not is_idle:
                 turn_tools = tools[initial_tool_count:]
                 if draft_ok:
-                    think_line, body = summarize_live_tools(turn_tools)
+                    if waiting_steps:
+                        think_line, body = (
+                            "Waiting for your approval...",
+                            f"{len(waiting_steps)} step(s) paused — check alert above.",
+                        )
+                    else:
+                        think_line, body = summarize_live_tools(turn_tools)
                     sig = f"{think_line}|{body}"
                     if sig != last_draft_sig or step % 6 == 0:
                         ok = await send_rich_draft(
@@ -667,12 +912,14 @@ async def watch_conversation(
                     launched_subagent = any(t.get("name") == "invoke_subagent" for t in turn_tools)
                     if progress_msg is not None and not launched_subagent:
                         try:
-                            await progress_msg.edit_text(f"✅ {title} — Done")
+                            await progress_msg.edit_text(f"✅ {title} — Done (0 running tasks)")
                         except Exception:
                             pass
                     out_text = final_text
                     if use_rich and turn_tools:
                         out_text += format_activity_details_markdown(turn_tools)
+                    if not launched_subagent:
+                        out_text += "\n\n✅ *Done (0 running tasks)*"
                     await send_long_message(bot, chat_id, out_text, use_rich=use_rich)
 
                     # Auto-send any [SEND_FILE: path] directives
@@ -709,11 +956,13 @@ async def watch_conversation(
                 else:
                     if progress_msg is not None:
                         try:
-                            await progress_msg.edit_text(f"✅ {title} is idle.")
+                            await progress_msg.edit_text(f"✅ {title} is idle (0 running tasks).")
                         except Exception:
                             pass
                     elif use_rich:
-                        await send_rich_message(BOT_TOKEN, chat_id, f"✅ **{title}** is idle.")
+                        await send_rich_message(
+                            BOT_TOKEN, chat_id, f"✅ **{title}** is idle (`0` running tasks)."
+                        )
                 return
     except asyncio.CancelledError:
         if progress_msg is not None:
@@ -779,6 +1028,7 @@ def _render_perms(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str |
     kb = _perms_keyboard(cfg)
     if use_rich:
         rows = [
+            ["Remote Approvals", "ON" if perms.get("allow_approvals", True) else "OFF"],
             ["Shell (`/sh`)", "ON" if perms.get("allow_shell") else "OFF"],
             ["Power (`/shutdown`)", "ON" if perms.get("allow_shutdown") else "OFF"],
             ["Files (`/get` & upload)", "ON" if perms.get("allow_files") else "OFF"],
@@ -1272,6 +1522,68 @@ async def cmd_volume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.effective_message.reply_text(f"❌ Volume error: {exc}")
 
 
+def _render_workflows(cfg: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup, str | None]:
+    use_rich = bool(cfg.get("rich_messages", True))
+    rows: list[list[InlineKeyboardButton]] = []
+    for i in range(0, len(AG_WORKFLOWS), 2):
+        rows.append(
+            [
+                InlineKeyboardButton(label, callback_data=f"wf:pick:{key}")
+                for key, _, label in AG_WORKFLOWS[i : i + 2]
+            ]
+        )
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="menu:home")])
+    kb = InlineKeyboardMarkup(rows)
+    if use_rich:
+        text = (
+            "### 🧩 Antigravity Workflows\n\n"
+            "Tap a workflow to attach it to your next prompt, or type any `/command` directly (e.g. `/plan`, `/grill_me`, `/brainstorm`)."
+        )
+        return text, kb, "rich"
+    text = (
+        "🧩 Antigravity Workflows\n\n"
+        "Tap a workflow to attach it to your next prompt, or type any /command directly (e.g. /plan, /grill_me)."
+    )
+    return text, kb, None
+
+
+async def cmd_workflows(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    cfg = load_config()
+    text, kb, pm = _render_workflows(cfg)
+    await _reply_menu(update.effective_message, text, kb, pm)
+
+
+async def _forward_slash_to_antigravity(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, raw_text: str
+) -> None:
+    parts = raw_text.split(None, 1)
+    cmd_token = parts[0].lstrip("/").split("@", 1)[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    ag_cmd = AG_WORKFLOW_ALIASES.get(cmd_token, f"/{cmd_token}")
+    prompt = f"{ag_cmd} {rest}".strip() if rest else ag_cmd
+    await _dispatch_to_antigravity(update, context, prompt, force_new=False)
+
+
+async def cmd_workflow_shortcut(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    raw_text = (update.effective_message.text or "").strip()
+    if not raw_text:
+        return
+    await _forward_slash_to_antigravity(update, context, raw_text)
+
+
+async def on_unknown_slash_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    raw_text = (update.effective_message.text or "").strip()
+    if not raw_text.startswith("/"):
+        return
+    await _forward_slash_to_antigravity(update, context, raw_text)
+
+
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update):
         return
@@ -1741,6 +2053,36 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif data == "menu:settings":
         text, kb, pm = _render_settings(cfg)
         await _edit_menu(query, text, kb, pm)
+    elif data == "menu:workflows":
+        text, kb, pm = _render_workflows(cfg)
+        await _edit_menu(query, text, kb, pm)
+    elif data.startswith("wf:pick:"):
+        key = data.split(":", 2)[2]
+        ag_cmd = AG_WORKFLOW_ALIASES.get(key, f"/{key}")
+        pending_workflow[query.message.chat_id] = ag_cmd
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"🚀 Send {ag_cmd} now", callback_data="wf:run"),
+                    InlineKeyboardButton("❌ Cancel", callback_data="wf:cancel"),
+                ]
+            ]
+        )
+        await query.edit_message_text(
+            f"🧩 Selected `{ag_cmd}`.\nSend your prompt now, or tap **Send {ag_cmd} now** to run it on its own.",
+            reply_markup=kb,
+        )
+    elif data == "wf:run":
+        ag_cmd = pending_workflow.pop(query.message.chat_id, None)
+        if not ag_cmd:
+            await query.edit_message_text("ℹ️ No workflow selected.")
+            return
+        await query.edit_message_text(f"🚀 Running `{ag_cmd}`...")
+        await _dispatch_to_antigravity(update, context, ag_cmd, force_new=False)
+    elif data == "wf:cancel":
+        pending_workflow.pop(query.message.chat_id, None)
+        text, kb, pm = _render_workflows(cfg)
+        await _edit_menu(query, text, kb, pm)
     elif data == "menu:perms":
         text, kb, pm = _render_perms(cfg)
         await _edit_menu(query, text, kb, pm)
@@ -1789,7 +2131,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"⚠️ Confirm PC {action.upper()}?", reply_markup=kb)
     elif data.startswith("perm:"):
         key = data.split(":", 1)[1]
-        if key in {"auto_watch", "auto_update", "rich_messages"}:
+        if key in {"auto_watch", "watch_all_chats", "auto_update", "rich_messages"}:
             cfg[key] = not cfg.get(key, True)
             save_config(cfg)
             text, kb, pm = _render_settings(cfg)
@@ -1799,6 +2141,49 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             save_config(cfg)
             text, kb, pm = _render_perms(cfg)
             await _edit_menu(query, text, kb, pm)
+    elif data.startswith("appr:"):
+        if not cfg["permissions"].get("allow_approvals", True):
+            await query.message.reply_text("🚫 Remote approvals are OFF. Enable in /perms.")
+            return
+        parts = data.split(":")
+        token = parts[1] if len(parts) > 1 else ""
+        choice = parts[2] if len(parts) > 2 else ""
+        entry = pending_interactions.get(token)
+        if not entry or entry.get("handled"):
+            try:
+                await query.edit_message_text("ℹ️ This approval request was already handled.")
+            except Exception:
+                pass
+            return
+        approve = choice in {"yes", "opt"}
+        opt_idx = int(parts[3]) if choice == "opt" and len(parts) > 3 and parts[3].isdigit() else None
+        payload = AntigravityClient.build_interaction_payload(
+            entry["kind"], entry["spec"], approve=approve, option_index=opt_idx
+        )
+        if not payload:
+            await query.message.reply_text(
+                f"ℹ️ Prompt type `{entry['kind']}` can't be submitted from Telegram — please handle on PC."
+            )
+            return
+        try:
+            await ag_client.submit_user_interaction(
+                entry["conversation_id"],
+                entry["trajectory_id"],
+                entry["step_index"],
+                payload,
+            )
+            entry["handled"] = True
+            notified_waiting_steps.pop((entry["conversation_id"], entry["step_index"]), None)
+            verdict = "✅ Approved from Telegram" if approve else "❌ Rejected from Telegram"
+            if choice == "opt" and opt_idx is not None:
+                qs = (entry["spec"].get("questions") or [{}])
+                opts = (qs[0].get("options") or []) if qs else []
+                picked = opts[opt_idx] if opt_idx < len(opts) else ""
+                picked_lbl = picked.get("text") if isinstance(picked, dict) else str(picked)
+                verdict = f"✅ Answered from Telegram: {picked_lbl}"
+            await query.edit_message_text(verdict)
+        except Exception as exc:
+            await query.message.reply_text(f"❌ Failed to send approval: {exc}")
     elif data == "chat:clear":
         cfg["active_conversation_id"] = None
         save_config(cfg)
@@ -1880,6 +2265,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         text_v, kb_v, pm_v = await _render_volume(state)
         await _reply_menu(update.effective_message, text_v, kb_v, pm_v)
         return
+
+    if chat_id := update.effective_chat.id if update.effective_chat else None:
+        wf_prefix = pending_workflow.pop(chat_id, None)
+        if wf_prefix:
+            text = f"{wf_prefix} {text}"
 
     await _dispatch_to_antigravity(update, context, text, force_new=False)
 
@@ -1977,11 +2367,57 @@ async def _send_startup_ping(application: Application) -> None:
             return
 
 
+async def _monitor_pc_chats(application: Application) -> None:
+    """Auto-watch active Antigravity Desktop App chats when enabled in settings."""
+    while True:
+        await asyncio.sleep(4.0)
+        try:
+            cfg = load_config()
+            if not cfg.get("watch_all_chats", True):
+                continue
+            ep = await ag_client._scan_endpoints(force=False)
+            if not ep:
+                continue
+            convs = await ag_client.list_conversations(page_size=10, auto_launch=False)
+            for conv in convs:
+                cid = conv.get("id")
+                if not cid:
+                    continue
+                st = conv.get("state") or {}
+                if st.get("runState") != "RUN_STATE_RUNNING":
+                    continue
+                existing = watch_tasks.get(cid)
+                if existing and not existing.done():
+                    continue
+                title = (conv.get("annotations") or {}).get("title") or st.get("summary") or cid[:8]
+                tstate = AntigravityClient.read_transcript_state(cid)
+                start_watching(
+                    application.bot,
+                    ALLOWED_USER_ID,
+                    cid,
+                    title_hint=str(title),
+                    baseline_steps=tstate["steps"],
+                    baseline_response=tstate["last_response"],
+                    wait_for_new_turn=False,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("PC chat monitor tick error: %s", exc)
+
+
 async def post_init(application: Application) -> None:
+    global monitor_task
     try:
         await application.bot.set_my_commands(
             [
                 BotCommand("start", "Show main menu & quick buttons"),
+                BotCommand("workflows", "Antigravity workflows (/plan, /grill-me...)"),
+                BotCommand("plan", "Run Antigravity /plan"),
+                BotCommand("grill_me", "Run Antigravity /grill-me"),
+                BotCommand("brainstorm", "Run Antigravity /brainstorming"),
+                BotCommand("boost", "Run Antigravity /boost"),
+                BotCommand("compact", "Run Antigravity /compact"),
                 BotCommand("chats", "List & switch Antigravity chats"),
                 BotCommand("new", "Start a new Antigravity chat"),
                 BotCommand("clear", "Clear active chat"),
@@ -2008,6 +2444,8 @@ async def post_init(application: Application) -> None:
         logger.warning("Failed to set bot commands during post_init: %s", exc)
 
     asyncio.create_task(_send_startup_ping(application))
+    if monitor_task is None or monitor_task.done():
+        monitor_task = asyncio.create_task(_monitor_pc_chats(application))
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2056,6 +2494,13 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("workflows", cmd_workflows))
+    app.add_handler(CommandHandler("plan", cmd_workflow_shortcut))
+    app.add_handler(CommandHandler("grill_me", cmd_workflow_shortcut))
+    app.add_handler(CommandHandler("grill", cmd_workflow_shortcut))
+    app.add_handler(CommandHandler("brainstorm", cmd_workflow_shortcut))
+    app.add_handler(CommandHandler("boost", cmd_workflow_shortcut))
+    app.add_handler(CommandHandler("compact", cmd_workflow_shortcut))
     app.add_handler(CommandHandler("chats", cmd_chats))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("clear", cmd_clear))
@@ -2088,6 +2533,7 @@ def main() -> None:
         )
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.COMMAND, on_unknown_slash_command))
 
     logger.info("Starting Antigravity Telegram Bridge for user %s...", ALLOWED_USER_ID)
     app.run_polling(drop_pending_updates=True)

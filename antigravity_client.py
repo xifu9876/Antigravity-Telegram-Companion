@@ -243,8 +243,12 @@ class AntigravityClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
-        return await self._call_service("product.v1.ConversationService", method, payload)
+    async def _call(
+        self, method: str, payload: dict[str, Any], auto_launch: bool = True
+    ) -> dict[str, Any]:
+        return await self._call_service(
+            "product.v1.ConversationService", method, payload, auto_launch=auto_launch
+        )
 
     @staticmethod
     def _load_models_disk_cache() -> dict[str, Any] | None:
@@ -440,6 +444,7 @@ class AntigravityClient:
         page_size: int = 15,
         include_archived: bool = False,
         page_token: str | None = None,
+        auto_launch: bool = True,
     ) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "pageSize": page_size,
@@ -447,7 +452,7 @@ class AntigravityClient:
         }
         if page_token:
             payload["pageToken"] = page_token
-        data = await self._call("ListConversations", payload)
+        data = await self._call("ListConversations", payload, auto_launch=auto_launch)
         return data.get("conversations", [])
 
     async def list_all_conversations(
@@ -552,15 +557,178 @@ class AntigravityClient:
             payload,
         )
 
-    async def get_trajectory_status(self, conversation_id: str) -> tuple[str | None, int]:
-        """Return (CASCADE_RUN_STATUS_*, num_total_steps) from GetCascadeTrajectory."""
-        data = await self._call_service(
+    async def get_trajectory(self, conversation_id: str) -> dict[str, Any]:
+        """Return the full GetCascadeTrajectory payload."""
+        return await self._call_service(
             "exa.language_server_pb.LanguageServerService",
             "GetCascadeTrajectory",
             {"cascadeId": conversation_id},
             auto_launch=False,
         )
+
+    async def get_trajectory_status(self, conversation_id: str) -> tuple[str | None, int]:
+        """Return (CASCADE_RUN_STATUS_*, num_total_steps) from GetCascadeTrajectory."""
+        data = await self.get_trajectory(conversation_id)
         return data.get("status"), int(data.get("numTotalSteps") or 0)
+
+    async def submit_user_interaction(
+        self,
+        conversation_id: str,
+        trajectory_id: str,
+        step_index: int,
+        interaction_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Submit an approval, denial, or ask-question answer via HandleCascadeUserInteraction."""
+        try:
+            return await self._call_service(
+                "exa.language_server_pb.LanguageServerService",
+                "HandleCascadeUserInteraction",
+                {
+                    "cascadeId": conversation_id,
+                    "interaction": {
+                        "trajectoryId": trajectory_id,
+                        "stepIndex": int(step_index),
+                        **interaction_payload,
+                    },
+                },
+                auto_launch=False,
+            )
+        except httpx.HTTPStatusError as exc:
+            detail = (exc.response.text or "").strip()
+            raise RuntimeError(
+                f"HTTP {exc.response.status_code}: {detail[:300] or exc}"
+            ) from exc
+
+    @staticmethod
+    def inspect_trajectory_state(traj: dict[str, Any]) -> dict[str, Any]:
+        """Inspect status, waiting-for-approval steps, and running background steps."""
+        status = traj.get("status")
+        num_total_steps = int(traj.get("numTotalSteps") or 0)
+        inner = traj.get("trajectory") or {}
+        trajectory_id = str(inner.get("trajectoryId") or "")
+        steps = inner.get("steps") or []
+
+        waiting_steps: list[dict[str, Any]] = []
+        running_background_count = 0
+
+        background_types = {
+            "CORTEX_STEP_TYPE_RUN_COMMAND",
+            "CORTEX_STEP_TYPE_INVOKE_SUBAGENT",
+            "CORTEX_STEP_TYPE_MCP_TOOL",
+        }
+        active_statuses = {
+            "CORTEX_STEP_STATUS_RUNNING",
+            "CORTEX_STEP_STATUS_PENDING",
+            "CORTEX_STEP_STATUS_QUEUED",
+        }
+        known_req_keys = (
+            "runCommand",
+            "permission",
+            "filePermission",
+            "askQuestion",
+            "mcp",
+            "openBrowserUrl",
+            "deploy",
+            "elicitation",
+        )
+
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            step_status = str(step.get("status") or "")
+            step_type = str(step.get("type") or "")
+            if step_status in active_statuses and step_type in background_types:
+                running_background_count += 1
+            if step_status != "CORTEX_STEP_STATUS_WAITING":
+                continue
+
+            req = step.get("requestedInteraction") or {}
+            kind = next((k for k in known_req_keys if isinstance(req.get(k), dict)), None)
+            spec = dict(req.get(kind) or {}) if kind else {}
+            if not kind and step_type == "CORTEX_STEP_TYPE_RUN_COMMAND":
+                kind = "runCommand"
+                spec = dict(step.get("runCommand") or {})
+            elif not kind:
+                kind = next(iter(req.keys()), step_type or "unknown")
+                if isinstance(req.get(kind), dict):
+                    spec = dict(req[kind])
+
+            # Enrich runCommand spec from step.runCommand if requestedInteraction omitted command text
+            if kind == "runCommand" and not (spec.get("proposedCommandLine") or spec.get("commandLine")):
+                rc = step.get("runCommand") or {}
+                if rc.get("proposedCommandLine") or rc.get("commandLine"):
+                    spec["proposedCommandLine"] = rc.get("proposedCommandLine") or rc.get("commandLine")
+
+            waiting_steps.append(
+                {
+                    "step_index": int(step.get("stepIndex") if step.get("stepIndex") is not None else idx),
+                    "step_type": step_type,
+                    "kind": kind,
+                    "spec": spec,
+                }
+            )
+
+        return {
+            "status": status,
+            "num_total_steps": num_total_steps,
+            "trajectory_id": trajectory_id,
+            "waiting_steps": waiting_steps,
+            "running_background_count": running_background_count,
+        }
+
+    @staticmethod
+    def build_interaction_payload(
+        kind: str,
+        spec: dict[str, Any],
+        approve: bool = True,
+        option_index: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Build the oneof interaction payload for HandleCascadeUserInteractionRequest."""
+        if kind == "runCommand":
+            cmd = str(spec.get("proposedCommandLine") or spec.get("commandLine") or "")
+            return {
+                "runCommand": {
+                    "confirm": bool(approve),
+                    "proposedCommandLine": cmd,
+                    "submittedCommandLine": cmd,
+                }
+            }
+        if kind in {"permission", "filePermission"}:
+            body: dict[str, Any] = {"allow": bool(approve)}
+            scope = spec.get("scope")
+            if scope is not None:
+                body["scope"] = scope
+            elif approve and kind == "permission":
+                body["scope"] = "PERMISSION_SCOPE_ONCE"
+            if spec.get("absolutePathUri"):
+                body["absolutePathUri"] = spec["absolutePathUri"]
+            return {kind: body}
+        if kind in {"mcp", "openBrowserUrl"}:
+            return {kind: {"confirm": bool(approve)}}
+        if kind == "askQuestion":
+            if not approve:
+                return {"askQuestion": {"cancelled": True, "responses": []}}
+            questions = spec.get("questions") or []
+            if not questions or option_index is None:
+                return None
+            q0 = questions[0] or {}
+            options = q0.get("options") or []
+            if option_index < 0 or option_index >= len(options):
+                return None
+            chosen = options[option_index]
+            opt_id = chosen.get("id") if isinstance(chosen, dict) else None
+            opt_text = chosen.get("text") if isinstance(chosen, dict) else str(chosen)
+            entry_resp: dict[str, Any] = {
+                "question": q0.get("question", ""),
+                "options": options,
+                "isMultiSelect": bool(q0.get("isMultiSelect", False)),
+            }
+            if opt_id is not None:
+                entry_resp["selectedOptionIds"] = [opt_id]
+            else:
+                entry_resp["writeInResponse"] = str(opt_text or "")
+            return {"askQuestion": {"cancelled": False, "responses": [entry_resp]}}
+        return None
 
     @staticmethod
     def transcript_paths(conversation_id: str) -> tuple[Path, Path]:
